@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rustsdr-core",
+    "crates/rustsdr-dsp",
+    "crates/rustsdr-hardware",
+    "crates/rustsdr-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+eframe = "0.37.0"
+rustfft = "6.4"
+num-complex = "0.4"
+nusb = "0.2"
+crossbeam-channel = "0.5"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rs-rtl = "0.5.2"

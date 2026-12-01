@@ -1,0 +1,14 @@
+[package]
+name = "rustsdr-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+num-complex.workspace = true
+rs-rtl.workspace = true
+
+rustsdr-core = { path = "../rustsdr-core" }
+rustsdr-hardware = { path = "../rustsdr-hardware" }
+rustsdr-dsp = { path = "../rustsdr-dsp" }

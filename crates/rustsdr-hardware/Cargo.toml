@@ -1,0 +1,13 @@
+[package]
+name = "rustsdr-hardware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustsdr-core = { path = "../rustsdr-core" }
+rs-rtl.workspace = true
+
+[dev-dependencies]
+num-complex.workspace = true
+rustsdr-dsp = { path = "../rustsdr-dsp" }
