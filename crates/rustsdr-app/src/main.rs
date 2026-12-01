@@ -8,13 +8,10 @@ use std::time::Duration;
 use eframe::egui;
 use num_complex::Complex32;
 
-use rs_rtl::{DeviceId, RtlSdr};
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
 use rustsdr_dsp::{Spectrum, compute_spectrum};
-use rustsdr_hardware::discover_rtl_devices;
+use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
-// One FFT frame contains 65,536 complex IQ samples.
-// Each complex sample contains two unsigned bytes: I and Q.
 const FFT_SIZE: usize = 65_536;
 const IQ_FRAME_BYTES: usize = FFT_SIZE * 2;
 
@@ -28,16 +25,20 @@ enum StreamMessage {
 }
 
 struct RustSdrApp {
+    // Hardware abstraction.
+    backend: Arc<dyn SdrBackend>,
+
+    // Receiver configuration and state.
     config: ReceiverConfig,
     state: ReceiverState,
 
+    // Device discovery.
     devices: Vec<SdrDeviceInfo>,
     selected_device: Option<String>,
-
     scanning: bool,
     scan_receiver: Option<Receiver<Result<Vec<SdrDeviceInfo>, String>>>,
 
-    // Live spectrum state
+    // Spectrum streaming.
     spectrum: Option<Spectrum>,
     stream_receiver: Option<Receiver<StreamMessage>>,
     stop_flag: Option<Arc<AtomicBool>>,
@@ -50,12 +51,13 @@ impl RustSdrApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
 
         Self {
+            backend: Arc::new(RsRtlBackend),
+
             config: ReceiverConfig::default(),
             state: ReceiverState::Disconnected,
 
             devices: Vec::new(),
             selected_device: None,
-
             scanning: false,
             scan_receiver: None,
 
@@ -72,18 +74,20 @@ impl RustSdrApp {
     // ---------------------------------------------------------
 
     fn scan_devices(&mut self, ctx: egui::Context) {
-        if self.scanning {
+        if self.scanning || self.state == ReceiverState::Running {
             return;
         }
 
         let (tx, rx) = mpsc::channel();
+
+        let backend = Arc::clone(&self.backend);
 
         self.scanning = true;
         self.error = None;
         self.scan_receiver = Some(rx);
 
         std::thread::spawn(move || {
-            let result = discover_rtl_devices();
+            let result = backend.discover_devices();
 
             let _ = tx.send(result);
             ctx.request_repaint();
@@ -125,7 +129,7 @@ impl RustSdrApp {
     }
 
     // ---------------------------------------------------------
-    // START / STOP RECEIVER
+    // START RECEIVER
     // ---------------------------------------------------------
 
     fn start_receiver(&mut self, ctx: egui::Context) {
@@ -149,11 +153,12 @@ impl RustSdrApp {
         };
 
         let config = self.config;
+        let backend = Arc::clone(&self.backend);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
 
-        // Bounded channel prevents old spectrum frames accumulating.
+        // A bounded channel prevents unlimited spectrum-frame accumulation.
         let (tx, rx) = mpsc::sync_channel::<StreamMessage>(2);
 
         self.error = None;
@@ -164,23 +169,30 @@ impl RustSdrApp {
         self.stream_receiver = Some(rx);
 
         std::thread::spawn(move || {
-            let result = run_receiver(device_index, config, worker_stop, &tx);
+            let result = run_receiver(backend.as_ref(), device_index, config, worker_stop, &tx);
 
             if let Err(error) = result {
                 let _ = tx.send(StreamMessage::Error(error));
             }
 
             let _ = tx.send(StreamMessage::Stopped);
-
             ctx.request_repaint();
         });
     }
+
+    // ---------------------------------------------------------
+    // STOP RECEIVER
+    // ---------------------------------------------------------
 
     fn stop_receiver(&mut self) {
         if let Some(stop_flag) = &self.stop_flag {
             stop_flag.store(true, Ordering::Relaxed);
         }
     }
+
+    // ---------------------------------------------------------
+    // RECEIVE SPECTRUM UPDATES
+    // ---------------------------------------------------------
 
     fn poll_stream(&mut self, ctx: &egui::Context) {
         let messages: Vec<StreamMessage> = self
@@ -230,10 +242,13 @@ impl RustSdrApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (color, text) = match self.state {
                     ReceiverState::Running => (egui::Color32::LIGHT_GREEN, "● RECEIVING"),
+
                     ReceiverState::Error => (egui::Color32::LIGHT_RED, "● ERROR"),
+
                     _ if !self.devices.is_empty() => {
                         (egui::Color32::LIGHT_GREEN, "● DEVICE DETECTED")
                     }
+
                     _ => (egui::Color32::LIGHT_RED, "● NO DEVICE"),
                 };
 
@@ -310,13 +325,14 @@ impl RustSdrApp {
     }
 
     // ---------------------------------------------------------
-    // RECEIVER CONFIGURATION
+    // RECEIVER CONTROLS
     // ---------------------------------------------------------
 
     fn receiver_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Receiver Configuration");
 
         ui.add_enabled_ui(self.state != ReceiverState::Running, |ui| {
+            // Center frequency.
             ui.horizontal(|ui| {
                 ui.label("Center frequency:");
 
@@ -330,6 +346,7 @@ impl RustSdrApp {
                 }
             });
 
+            // Sample rate.
             ui.horizontal(|ui| {
                 ui.label("Sample rate:");
 
@@ -349,6 +366,7 @@ impl RustSdrApp {
                     });
             });
 
+            // Gain.
             ui.horizontal(|ui| {
                 ui.label("RF gain:");
 
@@ -386,12 +404,15 @@ impl RustSdrApp {
                     ui.spinner();
                     ui.label("Receiving IQ samples...");
                 }
+
                 ReceiverState::Idle => {
                     ui.label("Receiver stopped");
                 }
+
                 ReceiverState::Disconnected => {
                     ui.label("Disconnected");
                 }
+
                 ReceiverState::Error => {
                     ui.colored_label(egui::Color32::LIGHT_RED, "Receiver error");
                 }
@@ -425,7 +446,6 @@ impl RustSdrApp {
 
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 19, 29));
 
-        // Reserve room for frequency and dBFS labels.
         let plot = egui::Rect::from_min_max(
             rect.min + egui::vec2(48.0, 12.0),
             rect.max - egui::vec2(12.0, 28.0),
@@ -579,55 +599,26 @@ impl RustSdrApp {
 // -------------------------------------------------------------
 
 fn run_receiver(
+    backend: &dyn SdrBackend,
     device_index: usize,
     config: ReceiverConfig,
     stop: Arc<AtomicBool>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
-    // Open selected hardware.
-    let mut sdr = RtlSdr::open(DeviceId::Index(device_index))
-        .map_err(|e| format!("Failed to open RTL-SDR: {e}"))?;
+    println!(
+        "[HARDWARE] Opening device using backend: {}",
+        backend.name()
+    );
 
-    // Configure receiver.
-    let frequency = u32::try_from(config.center_frequency.0)
-        .map_err(|_| "Frequency is outside the supported range".to_string())?;
+    // The backend handles device opening and configuration.
+    let mut stream = backend.open_stream(device_index, config)?;
 
-    sdr.set_sample_rate(config.sample_rate.0)
-        .map_err(|e| format!("Sample rate configuration failed: {e}"))?;
-
-    sdr.set_center_freq(frequency)
-        .map_err(|e| format!("Frequency configuration failed: {e}"))?;
-
-    sdr.set_bandwidth(0)
-        .map_err(|e| format!("Bandwidth configuration failed: {e}"))?;
-
-    match config.gain_db {
-        Some(gain) => {
-            sdr.set_gain_manual((gain * 10.0).round() as i32)
-                .map_err(|e| format!("Gain configuration failed: {e}"))?;
-        }
-        None => {
-            sdr.set_gain_auto()
-                .map_err(|e| format!("Automatic gain configuration failed: {e}"))?;
-        }
-    }
-
-    let actual_frequency = sdr.center_freq() as f64;
-    let actual_sample_rate = sdr.sample_rate() as f64;
-
-    // Start USB IQ streaming.
-    let reader = sdr
-        .start_streaming()
-        .map_err(|e| format!("Failed to start IQ streaming: {e}"))?;
+    println!("[HARDWARE] IQ streaming started");
 
     let mut pending = Vec::<u8>::with_capacity(IQ_FRAME_BYTES * 2);
 
     while !stop.load(Ordering::Relaxed) {
-        let chunk: Option<Vec<u8>> = reader
-            .recv()
-            .map_err(|e| format!("IQ streaming error: {e}"))?;
-
-        let Some(chunk) = chunk else {
+        let Some(chunk) = stream.read_chunk()? else {
             break;
         };
 
@@ -649,26 +640,34 @@ fn run_receiver(
                 })
                 .collect();
 
-            // Remove consumed IQ bytes, retaining any partial next frame.
+            // Consume the IQ bytes used for this FFT frame.
             pending.drain(..IQ_FRAME_BYTES);
 
-            let spectrum = compute_spectrum(&complex_samples, actual_frequency, actual_sample_rate)
-                .map_err(|e| format!("FFT processing failed: {e}"))?;
+            let spectrum = compute_spectrum(
+                &complex_samples,
+                config.center_frequency.0 as f64,
+                config.sample_rate.0 as f64,
+            )?;
 
-            // Drop stale frames rather than blocking USB acquisition.
+            // Don't block USB acquisition if the GUI is busy.
             match tx.try_send(StreamMessage::Spectrum(spectrum)) {
                 Ok(()) => {}
-                Err(TrySendError::Full(_)) => {}
+
+                Err(TrySendError::Full(_)) => {
+                    // Drop this spectrum frame.
+                }
+
                 Err(TrySendError::Disconnected(_)) => {
-                    reader.stop();
+                    stream.stop();
                     return Ok(());
                 }
             }
         }
     }
 
-    reader.stop();
-    drop(reader);
+    stream.stop();
+
+    println!("[HARDWARE] IQ streaming stopped");
 
     Ok(())
 }
@@ -687,6 +686,8 @@ impl eframe::App for RustSdrApp {
         ui.vertical(|ui| {
             self.header(ui);
 
+            let ctx = ui.ctx().clone();
+
             ui.columns(2, |columns| {
                 self.device_panel(&mut columns[0], &ctx);
                 self.receiver_controls(&mut columns[1], &ctx);
@@ -703,7 +704,7 @@ impl eframe::App for RustSdrApp {
     }
 }
 
-// Stop the worker when the application is closed.
+// Request receiver shutdown when the app is closed.
 impl Drop for RustSdrApp {
     fn drop(&mut self) {
         if let Some(stop_flag) = &self.stop_flag {
@@ -711,6 +712,10 @@ impl Drop for RustSdrApp {
         }
     }
 }
+
+// -------------------------------------------------------------
+// MAIN
+// -------------------------------------------------------------
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

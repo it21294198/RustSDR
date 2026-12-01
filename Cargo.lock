@@ -2832,7 +2832,6 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "num-complex",
- "rs-rtl",
  "rustsdr-core",
  "rustsdr-dsp",
  "rustsdr-hardware",

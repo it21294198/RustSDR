@@ -1,6 +1,10 @@
 use rs_rtl::DeviceDescriptors;
 use rustsdr_core::SdrDeviceInfo;
 
+mod backend;
+
+pub use backend::{IqStream, RsRtlBackend, SdrBackend};
+
 /// Discover connected RTL-SDR receivers.
 ///
 /// This only enumerates USB devices.
