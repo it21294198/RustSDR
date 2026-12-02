@@ -3,8 +3,10 @@ use rustfft::{Fft, FftPlanner};
 use std::f32::consts::PI;
 use std::sync::Arc;
 
+pub mod am;
 pub mod nfm;
 pub mod wfm;
+pub use am::AmDemodulator;
 pub use nfm::{NfmBandwidth, NfmDemodulator};
 pub use wfm::WfmDemodulator;
 

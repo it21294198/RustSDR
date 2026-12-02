@@ -10,7 +10,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
-use rustsdr_dsp::{NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, WfmDemodulator};
+use rustsdr_dsp::{
+    AmDemodulator, NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, WfmDemodulator,
+};
 use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
 const FFT_SIZE: usize = 65_536;
@@ -44,6 +46,7 @@ impl WaterfallPalette {
 enum DemodulationMode {
     Wfm,
     Nfm,
+    Am,
 }
 
 impl DemodulationMode {
@@ -51,6 +54,7 @@ impl DemodulationMode {
         match self {
             Self::Wfm => "WFM",
             Self::Nfm => "NFM",
+            Self::Am => "AM",
         }
     }
 }
@@ -765,6 +769,11 @@ impl RustSdrApp {
                             &mut self.demodulation_mode,
                             DemodulationMode::Nfm,
                             "NFM — Narrowband FM",
+                        );
+                        ui.selectable_value(
+                            &mut self.demodulation_mode,
+                            DemodulationMode::Am,
+                            "AM — Amplitude Modulation",
                         );
                     });
             });
@@ -1682,6 +1691,12 @@ fn run_receiver(
         } else {
             None
         };
+    let mut am_demodulator =
+        if config.sample_rate.0 == 2_400_000 && demodulation_mode == DemodulationMode::Am {
+            Some(AmDemodulator::new(config.sample_rate.0 as f32)?)
+        } else {
+            None
+        };
     let mut was_audio_enabled = false;
     let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
     let mut current_center_frequency_hz = config.center_frequency.0;
@@ -1702,6 +1717,9 @@ fn run_receiver(
                         demodulator.reset();
                     }
                     if let Some(demodulator) = &mut nfm_demodulator {
+                        demodulator.reset();
+                    }
+                    if let Some(demodulator) = &mut am_demodulator {
                         demodulator.reset();
                     }
                     if let Ok(mut queue) = audio_queue.lock() {
@@ -1732,6 +1750,9 @@ fn run_receiver(
             if let Some(demodulator) = &mut nfm_demodulator {
                 demodulator.reset();
             }
+            if let Some(demodulator) = &mut am_demodulator {
+                demodulator.reset();
+            }
         }
         was_audio_enabled = audio_now_enabled;
 
@@ -1739,6 +1760,8 @@ fn run_receiver(
             let audio_result = if let Some(demodulator) = &mut wfm_demodulator {
                 demodulator.process_iq_u8(&chunk)
             } else if let Some(demodulator) = &mut nfm_demodulator {
+                demodulator.process_iq_u8(&chunk)
+            } else if let Some(demodulator) = &mut am_demodulator {
                 demodulator.process_iq_u8(&chunk)
             } else {
                 Ok(Vec::new())
