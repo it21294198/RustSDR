@@ -788,7 +788,7 @@ impl RustSdrApp {
             );
 
             if self.state == ReceiverState::Running {
-                ui.selectable_label(selected, title);
+                let _ = ui.selectable_label(selected, title);
             } else if ui.selectable_label(selected, title).clicked() {
                 self.selected_device = Some(device.id.clone());
             }
@@ -2474,8 +2474,11 @@ mod rf_squelch_tests {
         );
         assert!(open);
 
-        let mut quiet = vec![0.2; 4800];
+        // Allow 300 ms for the 100 ms release time constant.
+        let mut quiet = vec![0.2; 14_400];
+
         apply_rf_squelch(&mut quiet, -64.0, -60.0, &mut gain, &mut open);
+
         assert!(!open);
         assert!(gain < 0.1);
     }
