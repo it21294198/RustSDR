@@ -11,7 +11,8 @@ use eframe::egui;
 
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
 use rustsdr_dsp::{
-    AmDemodulator, NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, WfmDemodulator,
+    AmDemodulator, NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, SsbDemodulator,
+    SsbSideband, WfmDemodulator,
 };
 use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
@@ -47,6 +48,8 @@ enum DemodulationMode {
     Wfm,
     Nfm,
     Am,
+    SsbUsb,
+    SsbLsb,
 }
 
 impl DemodulationMode {
@@ -55,6 +58,8 @@ impl DemodulationMode {
             Self::Wfm => "WFM",
             Self::Nfm => "NFM",
             Self::Am => "AM",
+            Self::SsbUsb => "SSB-USB",
+            Self::SsbLsb => "SSB-LSB",
         }
     }
 }
@@ -326,7 +331,8 @@ impl RustSdrApp {
 
         if self.config.sample_rate.0 != 2_400_000 {
             self.error = Some(
-                "WFM/NFM audio currently requires a 2.400 MS/s receiver sample rate.".to_string(),
+                "WFM/NFM/AM/SSB audio currently requires a 2.400 MS/s receiver sample rate."
+                    .to_string(),
             );
             return;
         }
@@ -775,6 +781,16 @@ impl RustSdrApp {
                             DemodulationMode::Am,
                             "AM — Amplitude Modulation",
                         );
+                        ui.selectable_value(
+                            &mut self.demodulation_mode,
+                            DemodulationMode::SsbUsb,
+                            "SSB — USB (Upper Sideband)",
+                        );
+                        ui.selectable_value(
+                            &mut self.demodulation_mode,
+                            DemodulationMode::SsbLsb,
+                            "SSB — LSB (Lower Sideband)",
+                        );
                     });
             });
 
@@ -871,7 +887,7 @@ impl RustSdrApp {
 
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label("FM audio:");
+            ui.label("Audio:");
 
             if self.audio_stream.is_some() {
                 if ui.button("■ Stop Audio").clicked() {
@@ -1697,6 +1713,18 @@ fn run_receiver(
         } else {
             None
         };
+    let ssb_sideband = match demodulation_mode {
+        DemodulationMode::SsbUsb => Some(SsbSideband::Usb),
+        DemodulationMode::SsbLsb => Some(SsbSideband::Lsb),
+        _ => None,
+    };
+    let mut ssb_demodulator = if config.sample_rate.0 == 2_400_000 {
+        ssb_sideband
+            .map(|sideband| SsbDemodulator::new(config.sample_rate.0 as f32, sideband))
+            .transpose()?
+    } else {
+        None
+    };
     let mut was_audio_enabled = false;
     let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
     let mut current_center_frequency_hz = config.center_frequency.0;
@@ -1720,6 +1748,9 @@ fn run_receiver(
                         demodulator.reset();
                     }
                     if let Some(demodulator) = &mut am_demodulator {
+                        demodulator.reset();
+                    }
+                    if let Some(demodulator) = &mut ssb_demodulator {
                         demodulator.reset();
                     }
                     if let Ok(mut queue) = audio_queue.lock() {
@@ -1753,6 +1784,9 @@ fn run_receiver(
             if let Some(demodulator) = &mut am_demodulator {
                 demodulator.reset();
             }
+            if let Some(demodulator) = &mut ssb_demodulator {
+                demodulator.reset();
+            }
         }
         was_audio_enabled = audio_now_enabled;
 
@@ -1762,6 +1796,8 @@ fn run_receiver(
             } else if let Some(demodulator) = &mut nfm_demodulator {
                 demodulator.process_iq_u8(&chunk)
             } else if let Some(demodulator) = &mut am_demodulator {
+                demodulator.process_iq_u8(&chunk)
+            } else if let Some(demodulator) = &mut ssb_demodulator {
                 demodulator.process_iq_u8(&chunk)
             } else {
                 Ok(Vec::new())

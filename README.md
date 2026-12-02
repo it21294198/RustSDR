@@ -1,25 +1,21 @@
-# RustSDR — AM demodulation update
+# RustSDR SSB update
 
-This update builds on the previous WFM/NFM + keyboard frequency tuning bundle.
+This update adds mono SSB reception in USB and LSB modes to the supplied RustSDR application.
 
-## Added
-- AM demodulation mode in the receiver mode selector.
-- `AmDemodulator` in `crates/rustsdr-dsp/src/am.rs`.
-- AM envelope detection, DC removal, audio low-pass filtering, and 48 kHz mono output.
-- AM DSP reset on retune and when audio playback starts.
-- Existing WFM and NFM paths retained.
+## Files
 
-## Install
-Extract this archive into the RustSDR workspace, replacing the included files:
-- `crates/rustsdr-dsp/src/lib.rs`
-- `crates/rustsdr-app/src/main.rs`
+- `crates/rustsdr-dsp/src/ssb.rs` — new SSB DSP implementation.
+- `crates/rustsdr-app/src/main.rs` — supplied application updated with USB/LSB choices and audio-worker integration.
+- `DSP_LIB_ADDITIONS.txt` — two lines to add to the existing DSP crate root.
 
-Add the new file:
-- `crates/rustsdr-dsp/src/am.rs`
+## Apply
 
-Keep your existing `wfm.rs` and `nfm.rs` unchanged.
+1. Back up the current files.
+2. Copy the included `main.rs` to `crates/rustsdr-app/src/main.rs`.
+3. Copy `ssb.rs` to `crates/rustsdr-dsp/src/ssb.rs`.
+4. Add the two declarations from `DSP_LIB_ADDITIONS.txt` to `crates/rustsdr-dsp/src/lib.rs`. Do not replace the rest of that file.
+5. Run:
 
-## Run
 ```bash
 cargo fmt --all
 cargo check --workspace
@@ -27,9 +23,14 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-## Notes
-- AM currently expects a 2.400 MS/s input rate.
-- Output is mono 48 kHz.
-- This is a basic envelope detector; synchronous AM detection, selectable AM bandwidth, and AGC controls are not included yet.
-- Tune the carrier close to the receiver center frequency for best results.
-- This source update has not been compiled against your full local workspace in this environment.
+## Current SSB limitations
+
+- Requires 2.400 MS/s input, matching the existing AM/NFM/WFM DSP implementations.
+- Fixed 250–3000 Hz voice passband.
+- Tune the SDR center frequency close to the suppressed carrier; no fine BFO control yet.
+- Mono audio only. No stereo, CW mode, noise blanker, or adaptive AGC.
+- This is an initial implementation and has not been compiled or tested against the user's local workspace in this environment.
+
+## Usage
+
+Select `SSB — USB` or `SSB — LSB`, start the receiver, then press `Play Audio`. Tune close to the signal's suppressed carrier. If speech sounds unnatural or silent, adjust the center frequency in small steps; a fine BFO control is a planned follow-up.

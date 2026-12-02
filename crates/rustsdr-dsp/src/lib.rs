@@ -9,6 +9,8 @@ pub mod wfm;
 pub use am::AmDemodulator;
 pub use nfm::{NfmBandwidth, NfmDemodulator};
 pub use wfm::WfmDemodulator;
+pub mod ssb;
+pub use ssb::{SsbDemodulator, SsbSideband};
 
 /// Frequency-domain representation of an IQ sample buffer.
 #[derive(Debug, Clone)]

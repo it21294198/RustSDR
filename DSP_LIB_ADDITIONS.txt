@@ -1,0 +1,6 @@
+Add these lines to crates/rustsdr-dsp/src/lib.rs alongside the existing AM/NFM/WFM module declarations and public re-exports:
+
+pub mod ssb;
+pub use ssb::{SsbDemodulator, SsbSideband};
+
+Do not replace the existing lib.rs; preserve the SpectrumProcessor and existing module declarations/re-exports.
