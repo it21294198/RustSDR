@@ -2989,6 +2989,7 @@ dependencies = [
  "rustsdr-core",
  "rustsdr-dsp",
  "rustsdr-hardware",
+ "rustsdr-recording",
 ]
 
 [[package]]

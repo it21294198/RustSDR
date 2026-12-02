@@ -5,8 +5,8 @@
 //! audio frequency, non-zero level, and stream chunk continuity.
 
 use rustsdr_dsp::{
-    AmBandwidth, AmDemodulator, AmDetectionMode, NfmBandwidth, NfmDemodulator,
-    SsbBandwidth, SsbDemodulator, SsbSideband, WfmDemodulator,
+    AmBandwidth, AmDemodulator, AmDetectionMode, NfmBandwidth, NfmDemodulator, SsbBandwidth,
+    SsbDemodulator, SsbSideband, WfmDemodulator,
 };
 use std::f32::consts::TAU;
 
@@ -29,12 +29,23 @@ fn make_am_iq(duration_s: f32, tone_hz: f32, modulation: f32, carrier_offset_hz:
         let t = n as f32 / IQ_RATE;
         let envelope = 0.22 * (1.0 + modulation * (TAU * tone_hz * t).cos());
         carrier_phase += TAU * carrier_offset_hz / IQ_RATE;
-        encode_iq((envelope * carrier_phase.cos(), envelope * carrier_phase.sin()), &mut iq);
+        encode_iq(
+            (
+                envelope * carrier_phase.cos(),
+                envelope * carrier_phase.sin(),
+            ),
+            &mut iq,
+        );
     }
     iq
 }
 
-fn make_fm_iq(duration_s: f32, tone_hz: f32, peak_deviation_hz: f32, carrier_offset_hz: f32) -> Vec<u8> {
+fn make_fm_iq(
+    duration_s: f32,
+    tone_hz: f32,
+    peak_deviation_hz: f32,
+    carrier_offset_hz: f32,
+) -> Vec<u8> {
     let count = (IQ_RATE * duration_s) as usize;
     let mut iq = Vec::with_capacity(count * 2);
     let mut phase = 0.0_f32;
@@ -80,7 +91,10 @@ fn tone_amplitude(samples: &[f32], sample_rate_hz: f32, tone_hz: f32) -> f32 {
 
 fn assert_audio_is_finite_and_nonempty(audio: &[f32]) {
     assert!(!audio.is_empty(), "demodulator returned no audio");
-    assert!(audio.iter().all(|sample| sample.is_finite()), "audio contains NaN/Inf");
+    assert!(
+        audio.iter().all(|sample| sample.is_finite()),
+        "audio contains NaN/Inf"
+    );
 }
 
 #[test]
@@ -103,7 +117,10 @@ fn am_synchronous_detector_tracks_small_carrier_offset() {
     let audio = demod.process_iq_u8(&iq).unwrap();
     assert_audio_is_finite_and_nonempty(&audio);
     let amplitude = tone_amplitude(&audio, AUDIO_RATE, 1_000.0);
-    assert!(amplitude > 0.025, "synchronous AM tone too weak: {amplitude}");
+    assert!(
+        amplitude > 0.025,
+        "synchronous AM tone too weak: {amplitude}"
+    );
 }
 
 #[test]
@@ -139,7 +156,8 @@ fn nfm_25k_recovers_known_audio_tone() {
 #[test]
 fn usb_recovers_positive_frequency_sideband() {
     let iq = make_ssb_iq(0.35, 1_000.0, SsbSideband::Usb);
-    let mut demod = SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Usb, SsbBandwidth::Khz3_0).unwrap();
+    let mut demod =
+        SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Usb, SsbBandwidth::Khz3_0).unwrap();
     demod.set_agc_enabled(false);
     let audio = demod.process_iq_u8(&iq).unwrap();
     assert_audio_is_finite_and_nonempty(&audio);
@@ -150,7 +168,8 @@ fn usb_recovers_positive_frequency_sideband() {
 #[test]
 fn lsb_recovers_negative_frequency_sideband() {
     let iq = make_ssb_iq(0.35, 1_000.0, SsbSideband::Lsb);
-    let mut demod = SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Lsb, SsbBandwidth::Khz3_0).unwrap();
+    let mut demod =
+        SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Lsb, SsbBandwidth::Khz3_0).unwrap();
     demod.set_agc_enabled(false);
     let audio = demod.process_iq_u8(&iq).unwrap();
     assert_audio_is_finite_and_nonempty(&audio);
@@ -161,35 +180,39 @@ fn lsb_recovers_negative_frequency_sideband() {
 #[test]
 fn ssb_sideband_filter_rejects_the_opposite_sideband() {
     let usb_iq = make_ssb_iq(0.35, 1_000.0, SsbSideband::Usb);
-    let mut lsb_demod = SsbDemodulator::with_bandwidth(
-        IQ_RATE, SsbSideband::Lsb, SsbBandwidth::Khz3_0,
-    ).unwrap();
+    let mut lsb_demod =
+        SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Lsb, SsbBandwidth::Khz3_0).unwrap();
     lsb_demod.set_agc_enabled(false);
     let rejected_audio = lsb_demod.process_iq_u8(&usb_iq).unwrap();
     let rejected = tone_amplitude(&rejected_audio, AUDIO_RATE, 1_000.0);
 
-    let mut usb_demod = SsbDemodulator::with_bandwidth(
-        IQ_RATE, SsbSideband::Usb, SsbBandwidth::Khz3_0,
-    ).unwrap();
+    let mut usb_demod =
+        SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Usb, SsbBandwidth::Khz3_0).unwrap();
     usb_demod.set_agc_enabled(false);
     let passed_audio = usb_demod.process_iq_u8(&usb_iq).unwrap();
     let passed = tone_amplitude(&passed_audio, AUDIO_RATE, 1_000.0);
 
     assert!(passed > 0.025, "wanted USB tone too weak: {passed}");
-    assert!(rejected < passed * 0.35,
-        "opposite-sideband rejection too low: wanted={passed}, rejected={rejected}");
+    assert!(
+        rejected < passed * 0.35,
+        "opposite-sideband rejection too low: wanted={passed}, rejected={rejected}"
+    );
 }
 
 #[test]
 fn cw_bfo_changes_the_recovered_beat_pitch() {
     let iq = make_ssb_iq(0.35, 700.0, SsbSideband::Usb);
-    let mut demod = SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Usb, SsbBandwidth::CwNarrow).unwrap();
+    let mut demod =
+        SsbDemodulator::with_bandwidth(IQ_RATE, SsbSideband::Usb, SsbBandwidth::CwNarrow).unwrap();
     demod.set_agc_enabled(false);
     demod.set_bfo_frequency_hz(500.0);
     let audio = demod.process_iq_u8(&iq).unwrap();
     assert_audio_is_finite_and_nonempty(&audio);
     let beat_amplitude = tone_amplitude(&audio, AUDIO_RATE, 200.0);
-    assert!(beat_amplitude > 0.015, "CW 200 Hz beat too weak: {beat_amplitude}");
+    assert!(
+        beat_amplitude > 0.015,
+        "CW 200 Hz beat too weak: {beat_amplitude}"
+    );
 }
 
 #[test]
@@ -205,8 +228,13 @@ fn am_processing_is_continuous_across_input_chunk_boundaries() {
         actual.extend(chunked.process_iq_u8(chunk).unwrap());
     }
     assert_eq!(actual.len(), expected.len());
-    let max_error = actual.iter().zip(&expected)
+    let max_error = actual
+        .iter()
+        .zip(&expected)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert!(max_error < 1e-6, "chunk boundary changed AM output; max error={max_error}");
+    assert!(
+        max_error < 1e-6,
+        "chunk boundary changed AM output; max error={max_error}"
+    );
 }

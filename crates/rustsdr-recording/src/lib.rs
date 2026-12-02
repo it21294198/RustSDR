@@ -1,4 +1,3 @@
-
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
@@ -81,7 +80,9 @@ impl fmt::Display for RecordingError {
             Self::InvalidMetadata(msg) => write!(f, "invalid recording metadata: {msg}"),
             Self::InvalidChunkSize => write!(f, "IQ chunk size must be at least 2 bytes and even"),
             Self::OddIqByteCount => write!(f, "recording ended with an incomplete IQ pair"),
-            Self::InvalidPlaybackSpeed => write!(f, "playback speed must be finite and greater than zero"),
+            Self::InvalidPlaybackSpeed => {
+                write!(f, "playback speed must be finite and greater than zero")
+            }
         }
     }
 }
@@ -97,10 +98,14 @@ impl std::error::Error for RecordingError {
 }
 
 impl From<io::Error> for RecordingError {
-    fn from(value: io::Error) -> Self { Self::Io(value) }
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
 }
 impl From<serde_json::Error> for RecordingError {
-    fn from(value: serde_json::Error) -> Self { Self::Json(value) }
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +134,10 @@ impl<W: Write> IqRecordingWriter<W> {
         writer.write_all(&(json.len() as u32).to_le_bytes())?;
         writer.write_all(&json)?;
 
-        Ok(Self { writer, iq_pairs_written: 0 })
+        Ok(Self {
+            writer,
+            iq_pairs_written: 0,
+        })
     }
 
     /// Append raw unsigned 8-bit interleaved IQ bytes without conversion.
@@ -139,7 +147,9 @@ impl<W: Write> IqRecordingWriter<W> {
             return Err(RecordingError::OddIqByteCount);
         }
         self.writer.write_all(bytes)?;
-        self.iq_pairs_written = self.iq_pairs_written.saturating_add((bytes.len() / 2) as u64);
+        self.iq_pairs_written = self
+            .iq_pairs_written
+            .saturating_add((bytes.len() / 2) as u64);
         Ok(())
     }
 
@@ -174,7 +184,9 @@ impl<R: Read> IqRecordingReader<R> {
         let mut magic = [0_u8; 8];
         reader.read_exact(&mut magic)?;
         if magic != MAGIC {
-            return Err(RecordingError::InvalidMetadata("file signature is not RUSTSDR".into()));
+            return Err(RecordingError::InvalidMetadata(
+                "file signature is not RUSTSDR".into(),
+            ));
         }
 
         let mut version = [0_u8; 2];
@@ -198,12 +210,20 @@ impl<R: Read> IqRecordingReader<R> {
         let metadata: IqRecordingMetadata = serde_json::from_slice(&json)?;
         metadata.validate()?;
 
-        Ok(Self { reader, metadata, bytes_read: 0 })
+        Ok(Self {
+            reader,
+            metadata,
+            bytes_read: 0,
+        })
     }
 
-    pub fn metadata(&self) -> &IqRecordingMetadata { &self.metadata }
+    pub fn metadata(&self) -> &IqRecordingMetadata {
+        &self.metadata
+    }
 
-    pub fn bytes_read(&self) -> u64 { self.bytes_read }
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read
+    }
 
     /// Read up to `max_bytes` of raw IQ. The returned buffer always contains
     /// complete I/Q pairs. `None` means clean end-of-file.
@@ -288,7 +308,9 @@ impl<R: Read> RealtimeIqPlayback<R> {
         Ok(())
     }
 
-    pub fn speed(&self) -> f64 { self.speed }
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
 
     pub fn metadata(&self) -> &IqRecordingMetadata {
         self.recording.metadata()
@@ -305,9 +327,8 @@ impl<R: Read> RealtimeIqPlayback<R> {
         let chunk = self.recording.read_chunk(self.chunk_bytes)?;
         if let Some(ref bytes) = chunk {
             let iq_pairs = bytes.len() / 2;
-            let seconds = iq_pairs as f64
-                / self.recording.metadata().sample_rate_hz as f64
-                / self.speed;
+            let seconds =
+                iq_pairs as f64 / self.recording.metadata().sample_rate_hz as f64 / self.speed;
             let duration = Duration::from_secs_f64(seconds.min(60.0));
             self.next_due = Some(Instant::now() + duration);
         } else {
@@ -345,8 +366,14 @@ mod tests {
         let mut reader = IqRecordingReader::new(Cursor::new(encoded)).unwrap();
         assert_eq!(reader.metadata().center_frequency_hz, 100_000_000);
         assert_eq!(reader.metadata().sample_rate_hz, 2_400_000);
-        assert_eq!(reader.read_chunk(4).unwrap().unwrap(), vec![127, 129, 0, 255]);
-        assert_eq!(reader.read_chunk(4).unwrap().unwrap(), vec![64, 192, 10, 20]);
+        assert_eq!(
+            reader.read_chunk(4).unwrap().unwrap(),
+            vec![127, 129, 0, 255]
+        );
+        assert_eq!(
+            reader.read_chunk(4).unwrap().unwrap(),
+            vec![64, 192, 10, 20]
+        );
         assert!(reader.read_chunk(4).unwrap().is_none());
         assert_eq!(reader.bytes_read(), iq.len() as u64);
     }
@@ -354,7 +381,10 @@ mod tests {
     #[test]
     fn writer_rejects_incomplete_iq_pair() {
         let mut writer = IqRecordingWriter::new(Vec::new(), &metadata()).unwrap();
-        assert!(matches!(writer.write_iq(&[1, 2, 3]), Err(RecordingError::OddIqByteCount)));
+        assert!(matches!(
+            writer.write_iq(&[1, 2, 3]),
+            Err(RecordingError::OddIqByteCount)
+        ));
     }
 
     #[test]
@@ -376,7 +406,10 @@ mod tests {
         let mut bytes = encoded_recording(&[1, 2]);
         bytes.push(3);
         let mut reader = IqRecordingReader::new(Cursor::new(bytes)).unwrap();
-        assert!(matches!(reader.read_chunk(16), Err(RecordingError::OddIqByteCount)));
+        assert!(matches!(
+            reader.read_chunk(16),
+            Err(RecordingError::OddIqByteCount)
+        ));
     }
 
     #[test]

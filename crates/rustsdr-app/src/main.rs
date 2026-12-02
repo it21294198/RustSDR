@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicI32, Ordering},
@@ -14,7 +16,10 @@ use rustsdr_dsp::{
     AmBandwidth, AmDemodulator, AmDetectionMode, NfmBandwidth, NfmDemodulator, Spectrum,
     SpectrumProcessor, SsbBandwidth, SsbDemodulator, SsbSideband, WfmDemodulator,
 };
-use rustsdr_hardware::{RsRtlBackend, SdrBackend};
+use rustsdr_hardware::{IqStream, RsRtlBackend, SdrBackend};
+use rustsdr_recording::{
+    IqRecordingMetadata, IqRecordingReader, IqRecordingWriter, RealtimeIqPlayback,
+};
 
 const FFT_SIZE: usize = 65_536;
 const IQ_FRAME_BYTES: usize = FFT_SIZE * 2;
@@ -70,11 +75,61 @@ enum StreamMessage {
     Spectrum(Spectrum),
     Tuned(u64),
     Error(String),
+    Recording(bool),
     Stopped,
 }
 
 enum ReceiverCommand {
     Tune(u64),
+    StartRecording(String),
+    StopRecording,
+    SetPlaybackSpeed(f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReceiverSourceMode {
+    Hardware,
+    Recording,
+}
+
+enum IqInput {
+    Hardware(Box<dyn IqStream>),
+    Recording(RealtimeIqPlayback<BufReader<File>>),
+}
+
+impl IqInput {
+    fn read_chunk(&mut self) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Hardware(stream) => stream.read_chunk(),
+            Self::Recording(playback) => playback.read_chunk().map_err(|e| e.to_string()),
+        }
+    }
+
+    fn tune(&mut self, frequency_hz: u64) -> Result<(), String> {
+        match self {
+            Self::Hardware(stream) => stream.tune(frequency_hz),
+            Self::Recording(_) => Err(
+                "Tuning a recording is not supported; use the recorded centre frequency.".into(),
+            ),
+        }
+    }
+
+    fn set_playback_speed(&mut self, speed: f64) -> Result<(), String> {
+        match self {
+            Self::Hardware(_) => Ok(()),
+            Self::Recording(playback) => playback.set_speed(speed).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn is_recording_file(&self) -> bool {
+        matches!(self, Self::Recording(_))
+    }
+
+    fn stop(&mut self) {
+        if let Self::Hardware(stream) = self {
+            stream.stop();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +148,11 @@ struct RustSdrApp {
     backend: Arc<dyn SdrBackend>,
     config: ReceiverConfig,
     state: ReceiverState,
+    source_mode: ReceiverSourceMode,
+    playback_path: String,
+    recording_path: String,
+    playback_speed: f64,
+    recording_active: bool,
     demodulation_mode: DemodulationMode,
     nfm_bandwidth: NfmBandwidth,
     am_bandwidth: AmBandwidth,
@@ -161,6 +221,11 @@ impl RustSdrApp {
             backend: Arc::new(RsRtlBackend),
             config: ReceiverConfig::default(),
             state: ReceiverState::Disconnected,
+            source_mode: ReceiverSourceMode::Hardware,
+            playback_path: String::new(),
+            recording_path: "capture.rsdr".to_string(),
+            playback_speed: 1.0,
+            recording_active: false,
             demodulation_mode: DemodulationMode::Wfm,
             nfm_bandwidth: NfmBandwidth::Khz12_5,
             am_bandwidth: AmBandwidth::Khz10,
@@ -284,19 +349,41 @@ impl RustSdrApp {
             return;
         }
 
-        let Some(selected_id) = self.selected_device.as_ref() else {
-            self.error = Some("Select an RTL-SDR device first.".to_string());
-            return;
-        };
-
-        let Some(device_index) = self
-            .devices
-            .iter()
-            .find(|device| &device.id == selected_id)
-            .map(|device| device.index)
-        else {
-            self.error = Some("Selected device is no longer available.".to_string());
-            return;
+        let (device_index, playback_path, device_name) = match self.source_mode {
+            ReceiverSourceMode::Hardware => {
+                let Some(selected_id) = self.selected_device.as_ref() else {
+                    self.error = Some("Select an RTL-SDR device first.".to_string());
+                    return;
+                };
+                let Some(device) = self.devices.iter().find(|device| &device.id == selected_id)
+                else {
+                    self.error = Some("Selected device is no longer available.".to_string());
+                    return;
+                };
+                (Some(device.index), None, Some(device.name.clone()))
+            }
+            ReceiverSourceMode::Recording => {
+                if self.playback_path.trim().is_empty() {
+                    self.error = Some("Enter a .rsdr recording path first.".to_string());
+                    return;
+                }
+                let reader = match IqRecordingReader::open(self.playback_path.trim()) {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        self.error = Some(format!("Could not open recording: {error}"));
+                        return;
+                    }
+                };
+                let metadata = reader.metadata().clone();
+                self.config.center_frequency.0 = metadata.center_frequency_hz;
+                self.config.sample_rate.0 = metadata.sample_rate_hz;
+                self.config.gain_db = metadata.gain_db;
+                (
+                    None,
+                    Some(self.playback_path.clone()),
+                    Some("RustSDR recording".to_string()),
+                )
+            }
         };
 
         let config = self.config;
@@ -309,6 +396,8 @@ impl RustSdrApp {
             self.ssb_bandwidth
         };
         let backend = Arc::clone(&self.backend);
+        let source_mode = self.source_mode;
+        let playback_speed = self.playback_speed;
         let audio_enabled = Arc::clone(&self.audio_enabled);
         let audio_queue = Arc::clone(&self.audio_queue);
         let bfo_frequency_hz = Arc::clone(&self.bfo_frequency_hz);
@@ -348,6 +437,10 @@ impl RustSdrApp {
             let result = run_receiver(
                 backend.as_ref(),
                 device_index,
+                playback_path,
+                device_name,
+                source_mode,
+                playback_speed,
                 config,
                 demodulation_mode,
                 nfm_bandwidth,
@@ -383,9 +476,41 @@ impl RustSdrApp {
         });
     }
 
+    fn load_recording(&mut self) {
+        match IqRecordingReader::open(self.playback_path.trim()) {
+            Ok(reader) => {
+                let metadata = reader.metadata().clone();
+                self.config.center_frequency.0 = metadata.center_frequency_hz;
+                self.config.sample_rate.0 = metadata.sample_rate_hz;
+                self.config.gain_db = metadata.gain_db;
+                self.source_mode = ReceiverSourceMode::Recording;
+                self.recording_active = false;
+                self.error = None;
+                println!(
+                    "[RECORDING] Loaded {} Hz / {} samples/s",
+                    metadata.center_frequency_hz, metadata.sample_rate_hz
+                );
+            }
+            Err(error) => self.error = Some(format!("Could not open recording: {error}")),
+        }
+    }
+
+    fn send_recording_command(&mut self, command: ReceiverCommand) {
+        if let Some(sender) = &self.tune_sender {
+            if let Err(error) = sender.send(command) {
+                self.error = Some(format!("Could not send recording command: {error}"));
+            }
+        }
+    }
+
     fn request_tune(&mut self, frequency_hz: u64) {
         if self.state != ReceiverState::Running {
             self.error = Some("Start the receiver before tuning.".to_string());
+            return;
+        }
+        if self.recording_active || self.source_mode == ReceiverSourceMode::Recording {
+            self.error =
+                Some("Tuning is disabled while recording or playing a recording.".to_string());
             return;
         }
 
@@ -414,7 +539,7 @@ impl RustSdrApp {
 
     fn start_audio(&mut self) {
         if self.state != ReceiverState::Running {
-            self.error = Some("Start the RTL-SDR receiver before playing audio.".to_string());
+            self.error = Some("Start the IQ source before playing audio.".to_string());
             return;
         }
 
@@ -706,6 +831,9 @@ impl RustSdrApp {
                 StreamMessage::Error(error) => {
                     self.error = Some(error);
                 }
+                StreamMessage::Recording(active) => {
+                    self.recording_active = active;
+                }
                 StreamMessage::Stopped => {
                     self.stop_audio();
                     self.state = if self.error.is_some() {
@@ -714,6 +842,7 @@ impl RustSdrApp {
                         ReceiverState::Idle
                     };
 
+                    self.recording_active = false;
                     self.stop_flag = None;
                     self.stream_receiver = None;
                     self.tune_sender = None;
@@ -767,6 +896,12 @@ impl RustSdrApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (color, text) = match self.state {
+                    ReceiverState::Running if self.source_mode == ReceiverSourceMode::Recording => {
+                        (egui::Color32::LIGHT_GREEN, "● PLAYING RECORDING")
+                    }
+                    ReceiverState::Running if self.recording_active => {
+                        (egui::Color32::LIGHT_RED, "● RECORDING IQ")
+                    }
                     ReceiverState::Running => (egui::Color32::LIGHT_GREEN, "● RECEIVING"),
                     ReceiverState::Error => (egui::Color32::LIGHT_RED, "● ERROR"),
                     _ if !self.devices.is_empty() => {
@@ -854,6 +989,59 @@ impl RustSdrApp {
     fn receiver_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Receiver Configuration");
 
+        ui.group(|ui| {
+            ui.label("IQ source");
+            ui.add_enabled_ui(self.state != ReceiverState::Running, |ui| {
+                egui::ComboBox::from_id_salt("iq_source_mode")
+                    .selected_text(match self.source_mode {
+                        ReceiverSourceMode::Hardware => "RTL-SDR hardware",
+                        ReceiverSourceMode::Recording => "Recorded IQ (.rsdr)",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.source_mode, ReceiverSourceMode::Hardware, "RTL-SDR hardware");
+                        ui.selectable_value(&mut self.source_mode, ReceiverSourceMode::Recording, "Recorded IQ (.rsdr)");
+                    });
+            });
+
+            if self.source_mode == ReceiverSourceMode::Recording {
+                ui.horizontal(|ui| {
+                    ui.label("Recording file:");
+                    ui.text_edit_singleline(&mut self.playback_path);
+                    if ui.add_enabled(self.state != ReceiverState::Running, egui::Button::new("Load")).clicked() {
+                        self.load_recording();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Playback speed:");
+                    if ui.add(egui::Slider::new(&mut self.playback_speed, 0.25..=4.0).suffix("x")).changed()
+                        && self.state == ReceiverState::Running
+                    {
+                        self.send_recording_command(ReceiverCommand::SetPlaybackSpeed(self.playback_speed));
+                    }
+                });
+                ui.small("Load a recording to populate its centre frequency and sample rate, then start playback.");
+            }
+
+            if self.source_mode == ReceiverSourceMode::Hardware {
+                ui.horizontal(|ui| {
+                    ui.label("Save IQ to:");
+                    ui.text_edit_singleline(&mut self.recording_path);
+                    if self.state == ReceiverState::Running {
+                        if self.recording_active {
+                            if ui.button("■ Stop Recording").clicked() {
+                                self.send_recording_command(ReceiverCommand::StopRecording);
+                            }
+                        } else if ui.button("● Record IQ").clicked() {
+                            self.send_recording_command(ReceiverCommand::StartRecording(self.recording_path.clone()));
+                        }
+                    }
+                });
+                if self.recording_active {
+                    ui.colored_label(egui::Color32::LIGHT_RED, "● Recording raw IQ — tuning and AFC are paused");
+                }
+            }
+        });
+
         // Independent, optional IQ-domain channel filter. The raw spectrum remains
         // unfiltered so the user can compare the selected passband against the RF view.
         ui.group(|ui| {
@@ -920,7 +1108,8 @@ impl RustSdrApp {
             ui.label("Center frequency:");
             let mut mhz = self.config.center_frequency.0 as f64 / 1_000_000.0;
             frequency_changed = ui
-                .add(
+                .add_enabled(
+                    self.source_mode == ReceiverSourceMode::Hardware && !self.recording_active,
                     egui::DragValue::new(&mut mhz)
                         .speed(0.001)
                         .range(0.0..=6_000.0)
@@ -1265,8 +1454,13 @@ impl RustSdrApp {
                 }
             } else if ui
                 .add_enabled(
-                    self.selected_device.is_some(),
-                    egui::Button::new("▶ Start Receiver"),
+                    self.source_mode == ReceiverSourceMode::Recording
+                        || self.selected_device.is_some(),
+                    egui::Button::new(if self.source_mode == ReceiverSourceMode::Recording {
+                        "▶ Play Recording"
+                    } else {
+                        "▶ Start Receiver"
+                    }),
                 )
                 .clicked()
             {
@@ -2446,7 +2640,11 @@ mod channel_filter_tests {
 
 fn run_receiver(
     backend: &dyn SdrBackend,
-    device_index: usize,
+    device_index: Option<usize>,
+    playback_path: Option<String>,
+    device_name: Option<String>,
+    source_mode: ReceiverSourceMode,
+    playback_speed: f64,
     config: ReceiverConfig,
     demodulation_mode: DemodulationMode,
     nfm_bandwidth: NfmBandwidth,
@@ -2472,14 +2670,28 @@ fn run_receiver(
     channel_filter_high_hz: Arc<AtomicI32>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
-    println!(
-        "[HARDWARE] Opening device using backend: {}",
-        backend.name()
-    );
+    let mut input = match source_mode {
+        ReceiverSourceMode::Hardware => {
+            let index = device_index.ok_or_else(|| "No hardware device selected".to_string())?;
+            println!(
+                "[HARDWARE] Opening device using backend: {}",
+                backend.name()
+            );
+            IqInput::Hardware(backend.open_stream(index, config)?)
+        }
+        ReceiverSourceMode::Recording => {
+            let path = playback_path.ok_or_else(|| "No recording path supplied".to_string())?;
+            let mut playback = RealtimeIqPlayback::open(&path).map_err(|e| e.to_string())?;
+            playback
+                .set_speed(playback_speed)
+                .map_err(|e| e.to_string())?;
+            println!("[RECORDING] Playing {path} at {playback_speed:.2}x");
+            IqInput::Recording(playback)
+        }
+    };
 
-    let mut stream = backend.open_stream(device_index, config)?;
-
-    println!("[HARDWARE] IQ streaming started");
+    println!("[IQ] Input stream started");
+    let mut recording_writer: Option<IqRecordingWriter<BufWriter<File>>> = None;
 
     let mut processor = SpectrumProcessor::new(FFT_SIZE)?;
     let mut wfm_demodulator =
@@ -2543,7 +2755,13 @@ fn run_receiver(
         loop {
             match command_rx.try_recv() {
                 Ok(ReceiverCommand::Tune(frequency_hz)) => {
-                    stream.tune(frequency_hz)?;
+                    if recording_writer.is_some() || input.is_recording_file() {
+                        let _ = tx.send(StreamMessage::Error(
+                            "Tuning is disabled while recording or playing a recording.".into(),
+                        ));
+                        continue;
+                    }
+                    input.tune(frequency_hz)?;
                     current_center_frequency_hz = frequency_hz;
                     afc_correction_hz = 0;
                     afc_smoothed_offset_hz = 0.0;
@@ -2572,13 +2790,67 @@ fn run_receiver(
                     channel_level_dbfs_x10.store(-1200, Ordering::Relaxed);
                     let _ = tx.send(StreamMessage::Tuned(frequency_hz));
                 }
+                Ok(ReceiverCommand::StartRecording(path)) => {
+                    if input.is_recording_file() {
+                        let _ = tx.send(StreamMessage::Error(
+                            "Cannot record from a recording playback source.".into(),
+                        ));
+                        continue;
+                    }
+                    if recording_writer.is_some() {
+                        continue;
+                    }
+                    if afc_correction_hz != 0 {
+                        input.tune(current_center_frequency_hz)?;
+                        afc_correction_hz = 0;
+                        afc_smoothed_offset_hz = 0.0;
+                        afc_offset_hz.store(0, Ordering::Relaxed);
+                    }
+                    let mut metadata =
+                        IqRecordingMetadata::new(current_center_frequency_hz, config.sample_rate.0);
+                    metadata.gain_db = config.gain_db;
+                    metadata.device_name = device_name.clone();
+                    match IqRecordingWriter::create(&path, &metadata) {
+                        Ok(writer) => {
+                            recording_writer = Some(writer);
+                            let _ = tx.send(StreamMessage::Recording(true));
+                            println!("[RECORDING] Started: {path}");
+                        }
+                        Err(error) => {
+                            let _ = tx.send(StreamMessage::Error(format!(
+                                "Could not start recording: {error}"
+                            )));
+                        }
+                    }
+                }
+                Ok(ReceiverCommand::StopRecording) => {
+                    if let Some(writer) = recording_writer.take() {
+                        match writer.finish() {
+                            Ok((_file, summary)) => println!(
+                                "[RECORDING] Saved {} IQ pairs ({} bytes)",
+                                summary.iq_pairs_written, summary.bytes_written
+                            ),
+                            Err(error) => {
+                                let _ = tx.send(StreamMessage::Error(format!(
+                                    "Could not finish recording: {error}"
+                                )));
+                            }
+                        }
+                        let _ = tx.send(StreamMessage::Recording(false));
+                    }
+                }
+                Ok(ReceiverCommand::SetPlaybackSpeed(speed)) => {
+                    if let Err(error) = input.set_playback_speed(speed) {
+                        let _ = tx.send(StreamMessage::Error(error));
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break,
             }
         }
 
         // Fetch the next chunk from the active hardware stream.
-        let chunk = match stream.read_chunk()? {
+        let chunk = match input.read_chunk()? {
             Some(chunk) => chunk,
             None => break,
         };
@@ -2587,11 +2859,22 @@ fn run_receiver(
             continue;
         }
 
+        // Record the untouched raw IQ bytes before any filtering or demodulation.
+        if let Some(writer) = &mut recording_writer {
+            writer
+                .write_iq(&chunk)
+                .map_err(|e| format!("IQ recording write failed: {e}"))?;
+        }
+
         let afc_mode = matches!(
             demodulation_mode,
             DemodulationMode::Wfm | DemodulationMode::Nfm
         );
-        if afc_mode && afc_enabled.load(Ordering::Relaxed) {
+        if afc_mode
+            && afc_enabled.load(Ordering::Relaxed)
+            && !input.is_recording_file()
+            && recording_writer.is_none()
+        {
             if let Some(offset_hz) = estimate_iq_frequency_offset_hz(&chunk, config.sample_rate.0) {
                 // Smooth short-term modulation/audio bias before making a tuner correction.
                 afc_smoothed_offset_hz = 0.92 * afc_smoothed_offset_hz + 0.08 * offset_hz;
@@ -2610,7 +2893,7 @@ fn run_receiver(
                                 + next_correction as i128)
                                 .clamp(1, u32::MAX as i128)
                                 as u32;
-                            stream.tune(hardware_frequency as u64)?;
+                            input.tune(hardware_frequency as u64)?;
                             afc_correction_hz = next_correction;
                             if let Some(demodulator) = &mut wfm_demodulator {
                                 demodulator.reset();
@@ -2800,9 +3083,23 @@ fn run_receiver(
 
     // Stop audio production and the hardware stream before returning.
     audio_enabled.store(false, Ordering::Relaxed);
-    stream.stop();
+    if let Some(writer) = recording_writer.take() {
+        match writer.finish() {
+            Ok((_file, summary)) => println!(
+                "[RECORDING] Finalized {} IQ pairs ({} bytes)",
+                summary.iq_pairs_written, summary.bytes_written
+            ),
+            Err(error) => {
+                let _ = tx.send(StreamMessage::Error(format!(
+                    "Could not finalize recording: {error}"
+                )));
+            }
+        }
+        let _ = tx.send(StreamMessage::Recording(false));
+    }
+    input.stop();
 
-    println!("[HARDWARE] IQ streaming stopped");
+    println!("[IQ] Input stream stopped");
 
     Ok(())
 }

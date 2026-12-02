@@ -12,3 +12,4 @@ cpal.workspace = true
 rustsdr-core = { path = "../rustsdr-core" }
 rustsdr-hardware = { path = "../rustsdr-hardware" }
 rustsdr-dsp = { path = "../rustsdr-dsp" }
+rustsdr-recording = { path = "../rustsdr-recording" }
