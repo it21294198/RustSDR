@@ -1,43 +1,25 @@
-# RustSDR — CW reception and resizable panels
+# RustSDR — Adjustable audio squelch update
 
-This update builds on the SSB bandwidth + BFO + AGC bundle.
+This update builds on the CW + resizable UI package. It preserves CW, SSB bandwidth selection, BFO, SSB AGC, and the adjustable hardware/spectrum/waterfall panels.
 
-## CW mode
+## New feature: audio squelch
 
-- Adds a `CW — Morse code` demodulation mode.
-- Uses the existing SSB USB product detector with a narrower 250–800 Hz passband (550 Hz nominal passband).
-- Keeps the live beat-pitch control, labelled `CW beat pitch` in CW mode.
-- Keeps SSB audio AGC available for CW reception.
-- CW audio still uses the existing 48 kHz mono output path.
+- Live enable/disable control.
+- Adjustable gate threshold from -80 to -20 dBFS.
+- 3 dB hysteresis helps prevent rapid switching near the threshold.
+- Smoothed opening and closing to reduce clicks.
+- Applies to demodulated WFM, NFM, AM, SSB, and CW audio.
+- Default is disabled.
 
-To receive CW, select CW, tune the RF centre frequency close to the Morse carrier, start the receiver, then use the beat-pitch control to adjust the audible tone. The 550 Hz filter is a basic narrow CW filter, not a full contest-grade roofing filter or decoder.
-
-## Resizable UI areas
-
-- Drag the vertical handle between the hardware and receiver configuration columns to resize their widths.
-- Drag the horizontal handle below the spectrum plot to change spectrum height.
-- Drag the horizontal handle below the waterfall plot to change waterfall height.
-- The main content is vertically scrollable so smaller window sizes remain usable.
-- The native application window remains resizable; its minimum size is unchanged.
+**Important distinction:** this first implementation is an audio-level noise gate, not a true RF squelch based on carrier-to-noise ratio or tuner RSSI. It can suppress quiet speech if the threshold is set too high. Start around -50 dBFS and adjust carefully.
 
 ## Files
 
-Replace:
+Replace `crates/rustsdr-app/src/main.rs`. The DSP file `crates/rustsdr-dsp/src/ssb.rs` is included unchanged to keep the update self-contained and preserve the preceding CW/SSB implementation.
 
-- `crates/rustsdr-app/src/main.rs`
-- `crates/rustsdr-dsp/src/ssb.rs`
-
-No `lib.rs` changes are needed if the previous SSB exports are already present:
-
-```rust
-pub use ssb::{SsbBandwidth, SsbDemodulator, SsbSideband};
-```
-
-Preserve all other workspace files and existing DSP module exports.
+No `lib.rs` changes are needed.
 
 ## Build and test
-
-From the workspace root:
 
 ```bash
 cargo fmt --all
@@ -46,7 +28,4 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-## Notes
-
-- This update was generated from the previous SSB AGC source bundle and retains its BFO, bandwidth, and AGC controls.
-- It has not been compiled against the local workspace. Run the commands above and share any compiler output if a fix is needed.
+The archive is generated from the previous CW/resizable source bundle. It has not been compiled against your local workspace; run the checks above before relying on it.

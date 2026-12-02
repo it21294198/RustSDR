@@ -128,6 +128,8 @@ struct RustSdrApp {
     // Shared with the receiver worker so BFO changes take effect live.
     bfo_frequency_hz: Arc<AtomicI32>,
     ssb_agc_enabled: Arc<AtomicBool>,
+    audio_squelch_enabled: Arc<AtomicBool>,
+    audio_squelch_threshold_dbfs: Arc<AtomicI32>,
 
     error: Option<String>,
 }
@@ -179,6 +181,8 @@ impl RustSdrApp {
             audio_output_sample_rate: FM_AUDIO_SAMPLE_RATE,
             bfo_frequency_hz: Arc::new(AtomicI32::new(0)),
             ssb_agc_enabled: Arc::new(AtomicBool::new(true)),
+            audio_squelch_enabled: Arc::new(AtomicBool::new(false)),
+            audio_squelch_threshold_dbfs: Arc::new(AtomicI32::new(-50)),
 
             error: None,
         }
@@ -277,6 +281,8 @@ impl RustSdrApp {
         let audio_queue = Arc::clone(&self.audio_queue);
         let bfo_frequency_hz = Arc::clone(&self.bfo_frequency_hz);
         let ssb_agc_enabled = Arc::clone(&self.ssb_agc_enabled);
+        let audio_squelch_enabled = Arc::clone(&self.audio_squelch_enabled);
+        let audio_squelch_threshold_dbfs = Arc::clone(&self.audio_squelch_threshold_dbfs);
         self.bfo_frequency_hz.store(0, Ordering::Relaxed);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -308,6 +314,8 @@ impl RustSdrApp {
                 audio_queue,
                 bfo_frequency_hz,
                 ssb_agc_enabled,
+                audio_squelch_enabled,
+                audio_squelch_threshold_dbfs,
                 &tx,
             );
 
@@ -944,6 +952,24 @@ impl RustSdrApp {
                 ui.small("Stop the receiver to change the SSB filter bandwidth.");
             }
         }
+
+        // Audio squelch is a demodulated-audio noise gate, not an RF RSSI squelch.
+        ui.horizontal_wrapped(|ui| {
+            let mut enabled = self.audio_squelch_enabled.load(Ordering::Relaxed);
+            if ui.checkbox(&mut enabled, "Audio squelch").changed() {
+                self.audio_squelch_enabled.store(enabled, Ordering::Relaxed);
+            }
+            let mut threshold = self.audio_squelch_threshold_dbfs.load(Ordering::Relaxed);
+            ui.add_enabled(
+                enabled,
+                egui::Slider::new(&mut threshold, -80..=-20)
+                    .suffix(" dBFS")
+                    .text("Gate threshold"),
+            );
+            self.audio_squelch_threshold_dbfs
+                .store(threshold, Ordering::Relaxed);
+        });
+        ui.small("Closes the audio during quiet/noisy passages. This measures demodulated audio level, not RF signal strength.");
 
         // SSB AGC can be toggled live while the receiver is running.
         if matches!(
@@ -1854,6 +1880,8 @@ fn run_receiver(
     audio_queue: Arc<Mutex<VecDeque<f32>>>,
     bfo_frequency_hz: Arc<AtomicI32>,
     ssb_agc_enabled: Arc<AtomicBool>,
+    audio_squelch_enabled: Arc<AtomicBool>,
+    audio_squelch_threshold_dbfs: Arc<AtomicI32>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     println!(
@@ -1903,6 +1931,8 @@ fn run_receiver(
         None
     };
     let mut was_audio_enabled = false;
+    let mut squelch_gain = 0.0_f32;
+    let mut squelch_open = false;
     let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
     let mut current_center_frequency_hz = config.center_frequency.0;
 
@@ -1933,6 +1963,8 @@ fn run_receiver(
                     if let Ok(mut queue) = audio_queue.lock() {
                         queue.clear();
                     }
+                    squelch_gain = 0.0;
+                    squelch_open = false;
                     let _ = tx.send(StreamMessage::Tuned(frequency_hz));
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1983,7 +2015,19 @@ fn run_receiver(
             };
 
             match audio_result {
-                Ok(samples) if !samples.is_empty() => {
+                Ok(mut samples) if !samples.is_empty() => {
+                    if audio_squelch_enabled.load(Ordering::Relaxed) {
+                        let threshold = audio_squelch_threshold_dbfs.load(Ordering::Relaxed) as f32;
+                        apply_audio_squelch(
+                            &mut samples,
+                            threshold,
+                            &mut squelch_gain,
+                            &mut squelch_open,
+                        );
+                    } else {
+                        squelch_gain = 1.0;
+                        squelch_open = true;
+                    }
                     if let Ok(mut queue) = audio_queue.lock() {
                         queue.extend(samples);
                         if queue.len() > MAX_AUDIO_QUEUE_SAMPLES {
@@ -2065,6 +2109,80 @@ fn run_receiver(
     println!("[HARDWARE] IQ streaming stopped");
 
     Ok(())
+}
+
+// -------------------------------------------------------------
+// AUDIO SQUELCH / NOISE GATE
+// -------------------------------------------------------------
+
+/// Apply a smoothed audio-level gate to a block of demodulated audio.
+/// This is deliberately an audio squelch, not an RF carrier/RSSI detector.
+fn apply_audio_squelch(
+    samples: &mut [f32],
+    threshold_dbfs: f32,
+    gate_gain: &mut f32,
+    gate_open: &mut bool,
+) {
+    if samples.is_empty() {
+        return;
+    }
+
+    let mean_square =
+        samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32;
+    let rms = mean_square.sqrt();
+    let level_dbfs = 20.0 * rms.max(1.0e-8).log10();
+
+    // 3 dB hysteresis prevents rapid opening/closing near the threshold.
+    if *gate_open {
+        if level_dbfs < threshold_dbfs - 3.0 {
+            *gate_open = false;
+        }
+    } else if level_dbfs >= threshold_dbfs {
+        *gate_open = true;
+    }
+
+    let target = if *gate_open { 1.0_f32 } else { 0.0_f32 };
+    const AUDIO_RATE_HZ: f32 = 48_000.0;
+    let time_constant = if target > *gate_gain {
+        0.008_f32
+    } else {
+        0.080_f32
+    };
+    let alpha = (-1.0 / (AUDIO_RATE_HZ * time_constant)).exp();
+
+    for sample in samples {
+        *gate_gain = alpha * *gate_gain + (1.0 - alpha) * target;
+        *sample *= *gate_gain;
+    }
+}
+
+#[cfg(test)]
+mod audio_squelch_tests {
+    use super::apply_audio_squelch;
+
+    #[test]
+    fn opens_above_threshold_and_closes_below_hysteresis() {
+        let mut gain = 0.0;
+        let mut open = false;
+        let mut loud = vec![0.2; 4800];
+        apply_audio_squelch(&mut loud, -30.0, &mut gain, &mut open);
+        assert!(open);
+        assert!(gain > 0.9);
+
+        let mut quiet = vec![0.0001; 14_400];
+        apply_audio_squelch(&mut quiet, -30.0, &mut gain, &mut open);
+        assert!(!open);
+        assert!(gain < 0.1);
+    }
+
+    #[test]
+    fn leaves_gate_open_for_levels_inside_hysteresis_band() {
+        let mut gain = 1.0;
+        let mut open = true;
+        let mut samples = vec![0.025; 240]; // approximately -32 dBFS
+        apply_audio_squelch(&mut samples, -30.0, &mut gain, &mut open);
+        assert!(open);
+    }
 }
 
 // -------------------------------------------------------------
