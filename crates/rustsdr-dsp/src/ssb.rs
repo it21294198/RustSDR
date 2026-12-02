@@ -14,6 +14,7 @@ pub enum SsbBandwidth {
     Khz1_8,
     Khz2_4,
     Khz3_0,
+    CwNarrow,
 }
 
 impl SsbBandwidth {
@@ -22,6 +23,7 @@ impl SsbBandwidth {
             Self::Khz1_8 => 1_800.0,
             Self::Khz2_4 => 2_400.0,
             Self::Khz3_0 => 3_000.0,
+            Self::CwNarrow => 800.0,
         }
     }
 
@@ -30,6 +32,7 @@ impl SsbBandwidth {
             Self::Khz1_8 => "1.8 kHz",
             Self::Khz2_4 => "2.4 kHz",
             Self::Khz3_0 => "3.0 kHz",
+            Self::CwNarrow => "CW 550 Hz",
         }
     }
 }
@@ -398,6 +401,7 @@ mod tests {
         assert_eq!(SsbBandwidth::Khz1_8.high_cut_hz(), 1_800.0);
         assert_eq!(SsbBandwidth::Khz2_4.high_cut_hz(), 2_400.0);
         assert_eq!(SsbBandwidth::Khz3_0.high_cut_hz(), 3_000.0);
+        assert_eq!(SsbBandwidth::CwNarrow.high_cut_hz(), 800.0);
     }
 
     #[test]

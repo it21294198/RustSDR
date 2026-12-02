@@ -1,33 +1,43 @@
-# RustSDR — SSB AGC update
+# RustSDR — CW reception and resizable panels
 
-This update builds on the previous SSB bandwidth + BFO implementation.
+This update builds on the SSB bandwidth + BFO + AGC bundle.
 
-## What's new
+## CW mode
 
-- SSB audio AGC (automatic gain control), enabled by default.
-- Live GUI checkbox to enable/bypass AGC while receiving.
-- Fast attack and slower release envelope/gain smoothing to reduce clipping and volume pumping.
-- AGC is applied after SSB audio filtering and before the final output limiter.
-- Adds basic tests for AGC state and finite, bounded output.
+- Adds a `CW — Morse code` demodulation mode.
+- Uses the existing SSB USB product detector with a narrower 250–800 Hz passband (550 Hz nominal passband).
+- Keeps the live beat-pitch control, labelled `CW beat pitch` in CW mode.
+- Keeps SSB audio AGC available for CW reception.
+- CW audio still uses the existing 48 kHz mono output path.
+
+To receive CW, select CW, tune the RF centre frequency close to the Morse carrier, start the receiver, then use the beat-pitch control to adjust the audible tone. The 550 Hz filter is a basic narrow CW filter, not a full contest-grade roofing filter or decoder.
+
+## Resizable UI areas
+
+- Drag the vertical handle between the hardware and receiver configuration columns to resize their widths.
+- Drag the horizontal handle below the spectrum plot to change spectrum height.
+- Drag the horizontal handle below the waterfall plot to change waterfall height.
+- The main content is vertically scrollable so smaller window sizes remain usable.
+- The native application window remains resizable; its minimum size is unchanged.
 
 ## Files
 
-Replace these files in the RustSDR workspace:
+Replace:
 
 - `crates/rustsdr-app/src/main.rs`
 - `crates/rustsdr-dsp/src/ssb.rs`
 
-The previous SSB export in `crates/rustsdr-dsp/src/lib.rs` must remain:
+No `lib.rs` changes are needed if the previous SSB exports are already present:
 
 ```rust
 pub use ssb::{SsbBandwidth, SsbDemodulator, SsbSideband};
 ```
 
-Do not replace the rest of `lib.rs`; preserve the other DSP module declarations and exports.
+Preserve all other workspace files and existing DSP module exports.
 
 ## Build and test
 
-Run from the workspace root:
+From the workspace root:
 
 ```bash
 cargo fmt --all
@@ -38,7 +48,5 @@ cargo run --release -p rustsdr-app
 
 ## Notes
 
-- AGC is enabled by default for SSB USB and LSB.
-- Use the `SSB audio AGC` checkbox to bypass it while receiving.
-- The AGC target and attack/release constants are currently fixed in `ssb.rs`; there is no AGC speed or target-level control yet.
-- This source bundle was generated from the previous SSB bandwidth update. It has not been compiled against the user's local workspace; run the commands above and share any compiler output if a fix is needed.
+- This update was generated from the previous SSB AGC source bundle and retains its BFO, bandwidth, and AGC controls.
+- It has not been compiled against the local workspace. Run the commands above and share any compiler output if a fix is needed.

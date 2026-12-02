@@ -50,6 +50,7 @@ enum DemodulationMode {
     Am,
     SsbUsb,
     SsbLsb,
+    Cw,
 }
 
 impl DemodulationMode {
@@ -60,6 +61,7 @@ impl DemodulationMode {
             Self::Am => "AM",
             Self::SsbUsb => "SSB-USB",
             Self::SsbLsb => "SSB-LSB",
+            Self::Cw => "CW",
         }
     }
 }
@@ -102,6 +104,9 @@ struct RustSdrApp {
     pan_position: f32,
     waterfall_seconds: f32,
     waterfall_height: usize,
+    spectrum_plot_height: f32,
+    waterfall_plot_height: f32,
+    hardware_panel_width: f32,
     waterfall_palette: WaterfallPalette,
     waterfall_levels: Vec<f32>,
     waterfall_pixels: Vec<egui::Color32>,
@@ -152,6 +157,9 @@ impl RustSdrApp {
             pan_position: 0.0,
             waterfall_seconds: DEFAULT_WATERFALL_SECONDS,
             waterfall_height: 183,
+            spectrum_plot_height: 300.0,
+            waterfall_plot_height: 260.0,
+            hardware_panel_width: 340.0,
             waterfall_palette: WaterfallPalette::Classic,
             waterfall_levels: vec![-160.0; WATERFALL_WIDTH * 183],
             waterfall_pixels: vec![egui::Color32::BLACK; WATERFALL_WIDTH * 183],
@@ -259,7 +267,11 @@ impl RustSdrApp {
         let config = self.config;
         let demodulation_mode = self.demodulation_mode;
         let nfm_bandwidth = self.nfm_bandwidth;
-        let ssb_bandwidth = self.ssb_bandwidth;
+        let ssb_bandwidth = if demodulation_mode == DemodulationMode::Cw {
+            SsbBandwidth::CwNarrow
+        } else {
+            self.ssb_bandwidth
+        };
         let backend = Arc::clone(&self.backend);
         let audio_enabled = Arc::clone(&self.audio_enabled);
         let audio_queue = Arc::clone(&self.audio_queue);
@@ -652,6 +664,35 @@ impl RustSdrApp {
     }
 
     // ---------------------------------------------------------
+    // RESIZABLE DISPLAY SPLITTERS
+    // ---------------------------------------------------------
+
+    fn plot_height_splitter(&mut self, ui: &mut egui::Ui, spectrum: bool) {
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 9.0), egui::Sense::drag());
+        let active = response.hovered() || response.dragged();
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(rect.center(), egui::vec2(72.0, 3.0)),
+            2.0,
+            if active {
+                egui::Color32::from_rgb(80, 150, 220)
+            } else {
+                egui::Color32::from_gray(70)
+            },
+        );
+        if response.dragged() {
+            let delta = response.drag_delta().y;
+            if spectrum {
+                self.spectrum_plot_height = (self.spectrum_plot_height + delta).clamp(140.0, 700.0);
+            } else {
+                self.waterfall_plot_height =
+                    (self.waterfall_plot_height + delta).clamp(100.0, 700.0);
+            }
+        }
+        response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    }
+
+    // ---------------------------------------------------------
     // HEADER
     // ---------------------------------------------------------
 
@@ -805,6 +846,11 @@ impl RustSdrApp {
                             DemodulationMode::SsbLsb,
                             "SSB — LSB (Lower Sideband)",
                         );
+                        ui.selectable_value(
+                            &mut self.demodulation_mode,
+                            DemodulationMode::Cw,
+                            "CW — Morse code",
+                        );
                     });
             });
 
@@ -902,11 +948,18 @@ impl RustSdrApp {
         // SSB AGC can be toggled live while the receiver is running.
         if matches!(
             self.demodulation_mode,
-            DemodulationMode::SsbUsb | DemodulationMode::SsbLsb
+            DemodulationMode::SsbUsb | DemodulationMode::SsbLsb | DemodulationMode::Cw
         ) {
             let mut agc_enabled = self.ssb_agc_enabled.load(Ordering::Relaxed);
             if ui
-                .checkbox(&mut agc_enabled, "SSB audio AGC (automatic volume)")
+                .checkbox(
+                    &mut agc_enabled,
+                    if self.demodulation_mode == DemodulationMode::Cw {
+                        "CW audio AGC (automatic volume)"
+                    } else {
+                        "SSB audio AGC (automatic volume)"
+                    },
+                )
                 .changed()
             {
                 self.ssb_agc_enabled.store(agc_enabled, Ordering::Relaxed);
@@ -917,10 +970,14 @@ impl RustSdrApp {
         // BFO remains adjustable while the receiver is running.
         if matches!(
             self.demodulation_mode,
-            DemodulationMode::SsbUsb | DemodulationMode::SsbLsb
+            DemodulationMode::SsbUsb | DemodulationMode::SsbLsb | DemodulationMode::Cw
         ) {
             ui.horizontal_wrapped(|ui| {
-                ui.label("SSB BFO:");
+                ui.label(if self.demodulation_mode == DemodulationMode::Cw {
+                    "CW beat pitch:"
+                } else {
+                    "SSB BFO:"
+                });
                 let mut bfo_hz = self.bfo_frequency_hz.load(Ordering::Relaxed);
                 let mut changed = ui
                     .add(
@@ -958,7 +1015,11 @@ impl RustSdrApp {
 
                 ui.label(format!("Current: {bfo_hz:+} Hz"));
             });
-            ui.label("Adjusts received audio pitch without retuning the RF centre frequency.");
+            ui.label(if self.demodulation_mode == DemodulationMode::Cw {
+                "Adjust the CW sidetone pitch. Tune the RF centre near the Morse carrier."
+            } else {
+                "Adjusts received audio pitch without retuning the RF centre frequency."
+            });
         }
 
         ui.separator();
@@ -1100,7 +1161,7 @@ impl RustSdrApp {
         let pan_position = self.pan_position;
 
         let (response, painter) = ui.allocate_painter(
-            egui::vec2(ui.available_width(), 320.0),
+            egui::vec2(ui.available_width(), self.spectrum_plot_height),
             egui::Sense::click(),
         );
 
@@ -1459,7 +1520,7 @@ impl RustSdrApp {
         });
 
         let (response, painter) = ui.allocate_painter(
-            egui::vec2(ui.available_width(), 220.0),
+            egui::vec2(ui.available_width(), self.waterfall_plot_height),
             egui::Sense::hover(),
         );
 
@@ -1829,6 +1890,7 @@ fn run_receiver(
     let ssb_sideband = match demodulation_mode {
         DemodulationMode::SsbUsb => Some(SsbSideband::Usb),
         DemodulationMode::SsbLsb => Some(SsbSideband::Lsb),
+        DemodulationMode::Cw => Some(SsbSideband::Usb),
         _ => None,
     };
     let mut ssb_demodulator = if config.sample_rate.0 == 2_400_000 {
@@ -2016,21 +2078,59 @@ impl eframe::App for RustSdrApp {
         let ctx = ui.ctx().clone();
         self.poll_stream(&ctx);
 
-        ui.vertical(|ui| {
-            self.header(ui);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.header(ui);
 
-            let ctx = ui.ctx().clone();
+                let ctx = ui.ctx().clone();
+                let available_width = ui.available_width();
+                let splitter_width = 8.0;
+                let left_width = self
+                    .hardware_panel_width
+                    .clamp(220.0, (available_width - 260.0 - splitter_width).max(220.0));
+                let right_width = (available_width - left_width - splitter_width).max(220.0);
+                let panel_height = ui.available_height().max(400.0);
 
-            ui.columns(2, |columns| {
-                self.device_panel(&mut columns[0], &ctx);
-                self.receiver_controls(&mut columns[1], &ctx);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_width, panel_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| self.device_panel(ui, &ctx),
+                    );
+
+                    let (split_rect, split_response) = ui.allocate_exact_size(
+                        egui::vec2(splitter_width, panel_height.min(420.0)),
+                        egui::Sense::drag(),
+                    );
+                    ui.painter().rect_filled(
+                        split_rect.shrink2(egui::vec2(2.0, 5.0)),
+                        3.0,
+                        if split_response.hovered() || split_response.dragged() {
+                            egui::Color32::from_rgb(80, 150, 220)
+                        } else {
+                            egui::Color32::from_gray(65)
+                        },
+                    );
+                    if split_response.dragged() {
+                        self.hardware_panel_width = (self.hardware_panel_width
+                            + split_response.drag_delta().x)
+                            .clamp(220.0, (available_width - 260.0).max(220.0));
+                    }
+                    split_response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_width, panel_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| self.receiver_controls(ui, &ctx),
+                    );
+                });
+
+                ui.separator();
+                self.spectrum_panel(ui);
+                self.plot_height_splitter(ui, true);
+                self.waterfall_panel(ui);
+                self.plot_height_splitter(ui, false);
             });
-
-            ui.separator();
-            self.spectrum_panel(ui);
-            ui.separator();
-            self.waterfall_panel(ui);
-        });
     }
 }
 
