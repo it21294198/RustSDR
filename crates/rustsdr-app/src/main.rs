@@ -26,6 +26,8 @@ const IQ_FRAME_BYTES: usize = FFT_SIZE * 2;
 
 const WATERFALL_WIDTH: usize = 512;
 const DEFAULT_WATERFALL_SECONDS: f32 = 5.0;
+const MIN_TUNABLE_FREQUENCY_HZ: u64 = 25_000_000;
+const MAX_TUNABLE_FREQUENCY_HZ: u64 = 1_760_000_000;
 const WATERFALL_SECONDS_OPTIONS: [f32; 4] = [2.0, 5.0, 10.0, 20.0];
 
 const FM_AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -169,6 +171,7 @@ struct RustSdrApp {
     max_dbfs: f32,
     zoom_factor: f32,
     pan_position: f32,
+    tune_step_hz: u64,
     waterfall_seconds: f32,
     waterfall_height: usize,
     spectrum_plot_height: f32,
@@ -242,6 +245,7 @@ impl RustSdrApp {
             max_dbfs: 0.0,
             zoom_factor: 1.0,
             pan_position: 0.0,
+            tune_step_hz: 100_000,
             waterfall_seconds: DEFAULT_WATERFALL_SECONDS,
             waterfall_height: 183,
             spectrum_plot_height: 300.0,
@@ -504,6 +508,8 @@ impl RustSdrApp {
     }
 
     fn request_tune(&mut self, frequency_hz: u64) {
+        let frequency_hz = frequency_hz.clamp(MIN_TUNABLE_FREQUENCY_HZ, MAX_TUNABLE_FREQUENCY_HZ);
+
         if self.state != ReceiverState::Running {
             self.error = Some("Start the receiver before tuning.".to_string());
             return;
@@ -1112,13 +1118,16 @@ impl RustSdrApp {
                     self.source_mode == ReceiverSourceMode::Hardware && !self.recording_active,
                     egui::DragValue::new(&mut mhz)
                         .speed(0.001)
-                        .range(0.0..=6_000.0)
+                        .range(25.0..=1_760.0)
                         .fixed_decimals(6)
                         .suffix(" MHz"),
                 )
                 .changed();
             if frequency_changed {
-                self.config.center_frequency.0 = (mhz * 1_000_000.0).round().max(0.0) as u64;
+                self.config.center_frequency.0 = (mhz * 1_000_000.0).round().clamp(
+                    MIN_TUNABLE_FREQUENCY_HZ as f64,
+                    MAX_TUNABLE_FREQUENCY_HZ as f64,
+                ) as u64;
             }
             ui.label("Type a frequency or scroll over the value");
         });
@@ -1952,6 +1961,100 @@ impl RustSdrApp {
 
             ui.colored_label(egui::Color32::from_rgb(255, 170, 50), "● Peak Hold");
         });
+
+        // Full-band frequency navigator for the RTL2832U/R828D receiver.
+        ui.separator();
+        ui.label("Frequency Navigator — 25 MHz to 1760 MHz");
+
+        let mut frequency_mhz = self.config.center_frequency.0 as f64 / 1_000_000.0;
+        let slider_response = ui.add(
+            egui::Slider::new(&mut frequency_mhz, 25.0..=1_760.0)
+                .step_by((self.tune_step_hz as f64 / 1_000_000.0).max(0.000001))
+                .suffix(" MHz")
+                .show_value(true),
+        );
+
+        if slider_response.changed() {
+            self.config.center_frequency.0 = (frequency_mhz * 1_000_000.0).round().clamp(
+                MIN_TUNABLE_FREQUENCY_HZ as f64,
+                MAX_TUNABLE_FREQUENCY_HZ as f64,
+            ) as u64;
+        }
+
+        // Commit the hardware tune once the slider drag ends, not every frame.
+        if (slider_response.drag_stopped() || slider_response.lost_focus())
+            && self.state == ReceiverState::Running
+        {
+            self.request_tune(self.config.center_frequency.0);
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "Current: {:.6} MHz",
+                self.config.center_frequency.0 as f64 / 1_000_000.0
+            ));
+
+            if ui.button("− Step").clicked() {
+                let next = self
+                    .config
+                    .center_frequency
+                    .0
+                    .saturating_sub(self.tune_step_hz)
+                    .max(MIN_TUNABLE_FREQUENCY_HZ);
+                self.config.center_frequency.0 = next;
+                if self.state == ReceiverState::Running {
+                    self.request_tune(next);
+                }
+            }
+
+            if ui.button("+ Step").clicked() {
+                let next = self
+                    .config
+                    .center_frequency
+                    .0
+                    .saturating_add(self.tune_step_hz)
+                    .min(MAX_TUNABLE_FREQUENCY_HZ);
+                self.config.center_frequency.0 = next;
+                if self.state == ReceiverState::Running {
+                    self.request_tune(next);
+                }
+            }
+
+            ui.label("Step:");
+            egui::ComboBox::from_id_salt("frequency_tune_step")
+                .selected_text(match self.tune_step_hz {
+                    1_000 => "1 kHz",
+                    5_000 => "5 kHz",
+                    10_000 => "10 kHz",
+                    25_000 => "25 kHz",
+                    50_000 => "50 kHz",
+                    100_000 => "100 kHz",
+                    250_000 => "250 kHz",
+                    500_000 => "500 kHz",
+                    1_000_000 => "1 MHz",
+                    5_000_000 => "5 MHz",
+                    10_000_000 => "10 MHz",
+                    _ => "Custom",
+                })
+                .show_ui(ui, |ui| {
+                    for (step, label) in [
+                        (1_000, "1 kHz"),
+                        (5_000, "5 kHz"),
+                        (10_000, "10 kHz"),
+                        (25_000, "25 kHz"),
+                        (50_000, "50 kHz"),
+                        (100_000, "100 kHz"),
+                        (250_000, "250 kHz"),
+                        (500_000, "500 kHz"),
+                        (1_000_000, "1 MHz"),
+                        (5_000_000, "5 MHz"),
+                        (10_000_000, "10 MHz"),
+                    ] {
+                        ui.selectable_value(&mut self.tune_step_hz, step, label);
+                    }
+                });
+        });
+        ui.small("Drag the bar to scan the receiver's supported range. Use the step buttons for channel-by-channel tuning.");
     }
 
     // ---------------------------------------------------------

@@ -11,7 +11,6 @@ pub use nfm::{NfmBandwidth, NfmDemodulator};
 pub use wfm::WfmDemodulator;
 pub mod ssb;
 pub use ssb::{SsbBandwidth, SsbDemodulator, SsbSideband};
-
 /// Frequency-domain representation of an IQ sample buffer.
 #[derive(Debug, Clone)]
 pub struct Spectrum {
