@@ -2,7 +2,10 @@ use num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::f32::consts::PI;
 use std::sync::Arc;
+
+pub mod nfm;
 pub mod wfm;
+pub use nfm::{NfmBandwidth, NfmDemodulator};
 pub use wfm::WfmDemodulator;
 
 /// Frequency-domain representation of an IQ sample buffer.
@@ -75,7 +78,6 @@ impl SpectrumProcessor {
             let window = self.window[index];
             self.fft_buffer[index] = Complex32::new(i * window, q * window);
         }
-
         self.finish_processing(center_frequency_hz, sample_rate_hz)
     }
 
@@ -95,11 +97,9 @@ impl SpectrumProcessor {
         if sample_rate_hz <= 0.0 {
             return Err("Sample rate must be positive".into());
         }
-
         for (index, sample) in samples.iter().enumerate() {
             self.fft_buffer[index] = *sample * self.window[index];
         }
-
         self.finish_processing(center_frequency_hz, sample_rate_hz)
     }
 
@@ -110,13 +110,11 @@ impl SpectrumProcessor {
     ) -> Result<Spectrum, String> {
         self.fft.process(&mut self.fft_buffer);
         let mut magnitudes_dbfs = Vec::with_capacity(self.fft_size);
-
         for index in 0..self.fft_size {
             let shifted_index = (index + self.fft_size / 2) % self.fft_size;
             let magnitude = self.fft_buffer[shifted_index].norm() / self.window_sum;
             magnitudes_dbfs.push(20.0 * magnitude.max(1e-6).log10());
         }
-
         Ok(Spectrum {
             center_frequency_hz,
             sample_rate_hz,
@@ -139,11 +137,9 @@ impl Spectrum {
     pub fn len(&self) -> usize {
         self.magnitudes_dbfs.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.magnitudes_dbfs.is_empty()
     }
-
     pub fn frequency_at(&self, index: usize) -> Option<f64> {
         if index >= self.len() {
             return None;
@@ -151,7 +147,6 @@ impl Spectrum {
         let offset = index as f64 - self.len() as f64 / 2.0;
         Some(self.center_frequency_hz + offset * self.bin_width_hz)
     }
-
     pub fn peak(&self) -> Option<(usize, f64, f32)> {
         let (index, magnitude) = self
             .magnitudes_dbfs
@@ -175,20 +170,17 @@ mod tests {
         let center_frequency = 100_000_000.0;
         let tone_bin = 100;
         let amplitude = 0.5;
-
         let samples: Vec<Complex32> = (0..n)
             .map(|i| {
                 let phase = 2.0 * PI * tone_bin as f32 * i as f32 / n as f32;
                 Complex32::new(amplitude * phase.cos(), amplitude * phase.sin())
             })
             .collect();
-
         let mut processor = SpectrumProcessor::new(n).unwrap();
         let spectrum = processor
             .process_samples(&samples, center_frequency, sample_rate)
             .unwrap();
         let (peak_index, _, peak_dbfs) = spectrum.peak().unwrap();
-
         assert_eq!(peak_index, n / 2 + tone_bin);
         assert!((peak_dbfs - (-6.02)).abs() < 0.1);
     }
@@ -202,7 +194,6 @@ mod tests {
             iq.push(255);
             iq.push(127);
         }
-
         let spectrum = processor
             .process_iq_u8(&iq, 100_000_000.0, 2_400_000.0)
             .unwrap();
@@ -213,7 +204,10 @@ mod tests {
     #[test]
     fn rejects_incorrect_iq_buffer_size() {
         let mut processor = SpectrumProcessor::new(1024).unwrap();
-        let result = processor.process_iq_u8(&[0; 100], 100_000_000.0, 2_400_000.0);
-        assert!(result.is_err());
+        assert!(
+            processor
+                .process_iq_u8(&[0; 100], 100_000_000.0, 2_400_000.0)
+                .is_err()
+        );
     }
 }

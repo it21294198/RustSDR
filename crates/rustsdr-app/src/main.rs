@@ -10,7 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
-use rustsdr_dsp::{Spectrum, SpectrumProcessor, WfmDemodulator};
+use rustsdr_dsp::{NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, WfmDemodulator};
 use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
 const FFT_SIZE: usize = 65_536;
@@ -40,6 +40,21 @@ impl WaterfallPalette {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DemodulationMode {
+    Wfm,
+    Nfm,
+}
+
+impl DemodulationMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wfm => "WFM",
+            Self::Nfm => "NFM",
+        }
+    }
+}
+
 enum StreamMessage {
     Spectrum(Spectrum),
     Tuned(u64),
@@ -61,6 +76,8 @@ struct RustSdrApp {
     backend: Arc<dyn SdrBackend>,
     config: ReceiverConfig,
     state: ReceiverState,
+    demodulation_mode: DemodulationMode,
+    nfm_bandwidth: NfmBandwidth,
 
     devices: Vec<SdrDeviceInfo>,
     selected_device: Option<String>,
@@ -105,6 +122,8 @@ impl RustSdrApp {
             backend: Arc::new(RsRtlBackend),
             config: ReceiverConfig::default(),
             state: ReceiverState::Disconnected,
+            demodulation_mode: DemodulationMode::Wfm,
+            nfm_bandwidth: NfmBandwidth::Khz12_5,
 
             devices: Vec::new(),
             selected_device: None,
@@ -222,6 +241,8 @@ impl RustSdrApp {
         };
 
         let config = self.config;
+        let demodulation_mode = self.demodulation_mode;
+        let nfm_bandwidth = self.nfm_bandwidth;
         let backend = Arc::clone(&self.backend);
         let audio_enabled = Arc::clone(&self.audio_enabled);
         let audio_queue = Arc::clone(&self.audio_queue);
@@ -246,6 +267,8 @@ impl RustSdrApp {
                 backend.as_ref(),
                 device_index,
                 config,
+                demodulation_mode,
+                nfm_bandwidth,
                 worker_stop,
                 command_rx,
                 audio_enabled,
@@ -299,7 +322,7 @@ impl RustSdrApp {
 
         if self.config.sample_rate.0 != 2_400_000 {
             self.error = Some(
-                "Mono WFM audio currently requires a 2.400 MS/s receiver sample rate.".to_string(),
+                "WFM/NFM audio currently requires a 2.400 MS/s receiver sample rate.".to_string(),
             );
             return;
         }
@@ -703,19 +726,71 @@ impl RustSdrApp {
     fn receiver_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Receiver Configuration");
 
+        // DragValue accepts direct keyboard entry and mouse-wheel increments.
+        // Keep it live while receiving so the user can tune without stopping.
+        let mut frequency_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Center frequency:");
+            let mut mhz = self.config.center_frequency.0 as f64 / 1_000_000.0;
+            frequency_changed = ui
+                .add(
+                    egui::DragValue::new(&mut mhz)
+                        .speed(0.001)
+                        .range(0.0..=6_000.0)
+                        .fixed_decimals(6)
+                        .suffix(" MHz"),
+                )
+                .changed();
+            if frequency_changed {
+                self.config.center_frequency.0 = (mhz * 1_000_000.0).round().max(0.0) as u64;
+            }
+            ui.label("Type a frequency or scroll over the value");
+        });
+        if frequency_changed && self.state == ReceiverState::Running {
+            self.request_tune(self.config.center_frequency.0);
+        }
+
         ui.add_enabled_ui(self.state != ReceiverState::Running, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Center frequency:");
-
-                let mut mhz = self.config.center_frequency.0 as f64 / 1_000_000.0;
-
-                if ui
-                    .add(egui::DragValue::new(&mut mhz).speed(0.001).suffix(" MHz"))
-                    .changed()
-                {
-                    self.config.center_frequency.0 = (mhz * 1_000_000.0).max(0.0) as u64;
-                }
+                ui.label("Demodulation:");
+                egui::ComboBox::from_id_salt("demodulation_mode")
+                    .selected_text(self.demodulation_mode.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.demodulation_mode,
+                            DemodulationMode::Wfm,
+                            "WFM — Broadcast FM",
+                        );
+                        ui.selectable_value(
+                            &mut self.demodulation_mode,
+                            DemodulationMode::Nfm,
+                            "NFM — Narrowband FM",
+                        );
+                    });
             });
+
+            if self.demodulation_mode == DemodulationMode::Nfm {
+                ui.horizontal(|ui| {
+                    ui.label("NFM channel:");
+                    egui::ComboBox::from_id_salt("nfm_bandwidth")
+                        .selected_text(match self.nfm_bandwidth {
+                            NfmBandwidth::Khz12_5 => "12.5 kHz",
+                            NfmBandwidth::Khz25 => "25 kHz",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.nfm_bandwidth,
+                                NfmBandwidth::Khz12_5,
+                                "12.5 kHz",
+                            );
+                            ui.selectable_value(
+                                &mut self.nfm_bandwidth,
+                                NfmBandwidth::Khz25,
+                                "25 kHz",
+                            );
+                        });
+                });
+            }
 
             ui.horizontal(|ui| {
                 ui.label("Sample rate:");
@@ -793,7 +868,10 @@ impl RustSdrApp {
                 if ui.button("■ Stop Audio").clicked() {
                     self.stop_audio();
                 }
-                ui.colored_label(egui::Color32::LIGHT_GREEN, "Playing mono WFM");
+                ui.colored_label(
+                    egui::Color32::LIGHT_GREEN,
+                    format!("Playing mono {}", self.demodulation_mode.label()),
+                );
             } else {
                 if ui
                     .add_enabled(
@@ -804,7 +882,7 @@ impl RustSdrApp {
                 {
                     self.start_audio();
                 }
-                ui.label("48 kHz mono WFM");
+                ui.label(format!("48 kHz mono {}", self.demodulation_mode.label()));
             }
 
             ui.label(format!("Output: {} Hz", self.audio_output_sample_rate));
@@ -1571,6 +1649,8 @@ fn run_receiver(
     backend: &dyn SdrBackend,
     device_index: usize,
     config: ReceiverConfig,
+    demodulation_mode: DemodulationMode,
+    nfm_bandwidth: NfmBandwidth,
     stop: Arc<AtomicBool>,
     command_rx: Receiver<ReceiverCommand>,
     audio_enabled: Arc<AtomicBool>,
@@ -1587,11 +1667,21 @@ fn run_receiver(
     println!("[HARDWARE] IQ streaming started");
 
     let mut processor = SpectrumProcessor::new(FFT_SIZE)?;
-    let mut wfm_demodulator = if config.sample_rate.0 == 2_400_000 {
-        Some(WfmDemodulator::new(config.sample_rate.0 as f32)?)
-    } else {
-        None
-    };
+    let mut wfm_demodulator =
+        if config.sample_rate.0 == 2_400_000 && demodulation_mode == DemodulationMode::Wfm {
+            Some(WfmDemodulator::new(config.sample_rate.0 as f32)?)
+        } else {
+            None
+        };
+    let mut nfm_demodulator =
+        if config.sample_rate.0 == 2_400_000 && demodulation_mode == DemodulationMode::Nfm {
+            Some(NfmDemodulator::new(
+                config.sample_rate.0 as f32,
+                nfm_bandwidth,
+            )?)
+        } else {
+            None
+        };
     let mut was_audio_enabled = false;
     let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
     let mut current_center_frequency_hz = config.center_frequency.0;
@@ -1609,6 +1699,9 @@ fn run_receiver(
                     stream.tune(frequency_hz)?;
                     current_center_frequency_hz = frequency_hz;
                     if let Some(demodulator) = &mut wfm_demodulator {
+                        demodulator.reset();
+                    }
+                    if let Some(demodulator) = &mut nfm_demodulator {
                         demodulator.reset();
                     }
                     if let Ok(mut queue) = audio_queue.lock() {
@@ -1636,24 +1729,33 @@ fn run_receiver(
             if let Some(demodulator) = &mut wfm_demodulator {
                 demodulator.reset();
             }
+            if let Some(demodulator) = &mut nfm_demodulator {
+                demodulator.reset();
+            }
         }
         was_audio_enabled = audio_now_enabled;
 
         if audio_now_enabled {
-            if let Some(demodulator) = &mut wfm_demodulator {
-                match demodulator.process_iq_u8(&chunk) {
-                    Ok(samples) if !samples.is_empty() => {
-                        if let Ok(mut queue) = audio_queue.lock() {
-                            queue.extend(samples);
-                            if queue.len() > MAX_AUDIO_QUEUE_SAMPLES {
-                                let excess = queue.len() - MAX_AUDIO_QUEUE_SAMPLES;
-                                queue.drain(..excess);
-                            }
+            let audio_result = if let Some(demodulator) = &mut wfm_demodulator {
+                demodulator.process_iq_u8(&chunk)
+            } else if let Some(demodulator) = &mut nfm_demodulator {
+                demodulator.process_iq_u8(&chunk)
+            } else {
+                Ok(Vec::new())
+            };
+
+            match audio_result {
+                Ok(samples) if !samples.is_empty() => {
+                    if let Ok(mut queue) = audio_queue.lock() {
+                        queue.extend(samples);
+                        if queue.len() > MAX_AUDIO_QUEUE_SAMPLES {
+                            let excess = queue.len() - MAX_AUDIO_QUEUE_SAMPLES;
+                            queue.drain(..excess);
                         }
                     }
-                    Ok(_) => {}
-                    Err(error) => eprintln!("[AUDIO] WFM DSP error: {error}"),
                 }
+                Ok(_) => {}
+                Err(error) => eprintln!("[AUDIO] {} DSP error: {error}", demodulation_mode.label()),
             }
         }
 

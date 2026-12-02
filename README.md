@@ -1,20 +1,41 @@
-# RustSDR: Mono WFM Audio milestone
+# RustSDR: NFM and keyboard/wheel tuning update
 
-This update adds first-pass mono wideband-FM broadcast demodulation and native audio playback.
+This update adds a first-pass narrowband FM receiver while retaining the existing WFM path.
 
 ## Files
 
-Copy these into the existing workspace:
+Copy these files into the matching locations in your RustSDR workspace:
 
-- `Cargo.toml` -> workspace root `Cargo.toml`
-- `crates/rustsdr-app/Cargo.toml` -> same path
-- `crates/rustsdr-app/src/main.rs` -> same path
-- `crates/rustsdr-dsp/src/lib.rs` -> same path
-- `crates/rustsdr-dsp/src/wfm.rs` -> new file
+- `crates/rustsdr-dsp/src/lib.rs` — updated DSP crate root with NFM exports.
+- `crates/rustsdr-dsp/src/nfm.rs` — new NFM demodulator.
+- `crates/rustsdr-app/src/main.rs` — updated application with WFM/NFM selection and live frequency control.
 
-The supplied `rustsdr-dsp/src/lib.rs` was retained and extended with the WFM module export.
+No new Cargo dependencies are required. The existing `cpal`, `num-complex`, and `rustfft` dependencies are used.
+
+## Features
+
+### NFM
+
+- 12.5 kHz and 25 kHz channel bandwidth choices.
+- Input rate: 2.4 MS/s.
+- Output: mono 48 kHz audio.
+- Existing CPAL output queue and audio device pipeline are reused.
+- DSP state and queued audio are reset when tuning.
+
+This is an initial mono NFM implementation. It does not include CTCSS/DCS decoding, squelch, de-emphasis configuration, or automatic channel-spacing detection.
+
+### Frequency control
+
+The center-frequency `DragValue` remains available while the receiver is running:
+
+- Click the MHz value and type a frequency.
+- Scroll the mouse wheel while hovering over the value to adjust it.
+- The current implementation uses a 1 kHz-per-step drag speed (`0.001 MHz`).
+- A changed value is sent to the active receiver for live retuning.
 
 ## Build
+
+From the workspace root:
 
 ```bash
 cargo fmt --all
@@ -23,30 +44,21 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-On macOS, CPAL uses CoreAudio. On Linux, install the development packages required by your distribution's audio backend (commonly ALSA development headers). On Windows, CPAL uses native Windows audio APIs.
+## Using NFM
 
-## How to listen
+1. Set the receiver sample rate to `2.400 MS/s`.
+2. Stop the receiver if it is already running.
+3. Select `NFM — Narrowband FM`.
+4. Select the channel filter bandwidth:
+   - `12.5 kHz` for narrow channel plans.
+   - `25 kHz` for wider channel plans.
+5. Start the receiver.
+6. Press `Play Audio`.
 
-1. Set the receiver sample rate to **2.400 MS/s**. This initial WFM DSP implementation intentionally requires this rate.
-2. Scan and select your RTL-SDR.
-3. Start the receiver.
-4. Click a strong FM broadcast station on the spectrum to tune it to the center frequency.
-5. Press **Play Audio** in the Receiver Configuration panel.
-6. Adjust macOS system volume or use headphones.
-7. Press **Stop Audio** to mute/stop playback without stopping the spectrum display.
-
-## DSP details and limitations
-
-- Input is interleaved unsigned 8-bit RTL-SDR IQ.
-- The selected station must be tuned near the receiver center frequency; click-to-tune currently centers the station.
-- Channel filtering and decimation: 2.4 MS/s -> 240 kS/s.
-- FM phase discriminator, 75 us de-emphasis, audio low-pass filtering and decimation: 240 kS/s -> 48 kHz.
-- Mono only: no stereo pilot decoding and no RDS.
-- The initial FIR implementation is intended for a first listening test, not a calibrated broadcast receiver.
-- The default audio output device is used. Device selection and a GUI volume control are future improvements.
-- If you change the receiver sample rate away from 2.4 MS/s, WFM demodulator construction will report an error; set it back to 2.4 MS/s for this milestone.
-- The audio queue is bounded to limit latency if the audio callback falls behind.
+The WFM option remains available. Select WFM and use the existing mono broadcast-FM path.
 
 ## Notes
 
-The worker shares incoming IQ data between spectrum processing and WFM audio processing. Audio is processed only while playback is enabled. Tuning resets the demodulator and clears queued audio to avoid carrying samples from the previous station into the new station.
+- The receiver's center frequency must be set to the RF channel center. Use the frequency field or click the spectrum.
+- The NFM implementation currently requires 2.4 MS/s, just like the current WFM implementation.
+- This code has been generated as an incremental source update; compile and test it on the target workspace before relying on it for reception.
