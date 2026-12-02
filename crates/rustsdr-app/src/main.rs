@@ -14,6 +14,9 @@ use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 const FFT_SIZE: usize = 65_536;
 const IQ_FRAME_BYTES: usize = FFT_SIZE * 2;
 
+const WATERFALL_WIDTH: usize = 512;
+const WATERFALL_HEIGHT: usize = 180;
+
 enum StreamMessage {
     Spectrum(Spectrum),
     Error(String),
@@ -36,6 +39,11 @@ struct RustSdrApp {
     max_dbfs: f32,
     zoom_factor: f32,
     pan_position: f32,
+    waterfall_levels: Vec<f32>,
+    waterfall_pixels: Vec<egui::Color32>,
+    waterfall_texture: Option<egui::TextureHandle>,
+    waterfall_render_min_dbfs: f32,
+    waterfall_render_max_dbfs: f32,
     stream_receiver: Option<Receiver<StreamMessage>>,
     stop_flag: Option<Arc<AtomicBool>>,
 
@@ -62,6 +70,11 @@ impl RustSdrApp {
             max_dbfs: 0.0,
             zoom_factor: 1.0,
             pan_position: 0.0,
+            waterfall_levels: vec![-160.0; WATERFALL_WIDTH * WATERFALL_HEIGHT],
+            waterfall_pixels: vec![egui::Color32::BLACK; WATERFALL_WIDTH * WATERFALL_HEIGHT],
+            waterfall_texture: None,
+            waterfall_render_min_dbfs: f32::NAN,
+            waterfall_render_max_dbfs: f32::NAN,
             stream_receiver: None,
             stop_flag: None,
 
@@ -184,6 +197,75 @@ impl RustSdrApp {
     }
 
     // ---------------------------------------------------------
+    // WATERFALL DATA
+    // ---------------------------------------------------------
+
+    fn update_waterfall(&mut self, spectrum: &Spectrum, ctx: &egui::Context) {
+        let count = spectrum.len();
+
+        if count == 0 {
+            return;
+        }
+
+        // Compress the FFT into a fixed-width row. Maximum aggregation
+        // helps retain narrow signals when reducing the number of bins.
+        let mut row = vec![-160.0_f32; WATERFALL_WIDTH];
+
+        for (x, level) in row.iter_mut().enumerate() {
+            let start = x * count / WATERFALL_WIDTH;
+            let end = ((x + 1) * count / WATERFALL_WIDTH)
+                .max(start + 1)
+                .min(count);
+
+            *level = spectrum.magnitudes_dbfs[start..end]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+        }
+
+        // Move older history upward by one row.
+        self.waterfall_levels.copy_within(WATERFALL_WIDTH.., 0);
+
+        // Newest spectrum is drawn at the bottom.
+        let bottom_start = (WATERFALL_HEIGHT - 1) * WATERFALL_WIDTH;
+        self.waterfall_levels[bottom_start..].copy_from_slice(&row);
+
+        self.upload_waterfall_texture(ctx);
+    }
+
+    fn clear_waterfall(&mut self, ctx: &egui::Context) {
+        self.waterfall_levels.fill(-160.0);
+        self.upload_waterfall_texture(ctx);
+    }
+
+    /// Recolor the entire history using the current dBFS display range.
+    /// This means changing the intensity controls also updates old rows.
+    fn upload_waterfall_texture(&mut self, ctx: &egui::Context) {
+        for (pixel, level) in self
+            .waterfall_pixels
+            .iter_mut()
+            .zip(self.waterfall_levels.iter())
+        {
+            *pixel = waterfall_color(*level, self.min_dbfs, self.max_dbfs);
+        }
+
+        let image = egui::ColorImage::new(
+            [WATERFALL_WIDTH, WATERFALL_HEIGHT],
+            self.waterfall_pixels.clone(),
+        );
+
+        if let Some(texture) = &mut self.waterfall_texture {
+            texture.set(image, egui::TextureOptions::NEAREST);
+        } else {
+            self.waterfall_texture =
+                Some(ctx.load_texture("rustsdr-waterfall", image, egui::TextureOptions::NEAREST));
+        }
+
+        self.waterfall_render_min_dbfs = self.min_dbfs;
+        self.waterfall_render_max_dbfs = self.max_dbfs;
+    }
+
+    // ---------------------------------------------------------
     // RECEIVE SPECTRUM UPDATES
     // ---------------------------------------------------------
 
@@ -197,6 +279,8 @@ impl RustSdrApp {
         for message in messages {
             match message {
                 StreamMessage::Spectrum(spectrum) => {
+                    self.update_waterfall(&spectrum, ctx);
+
                     if self.peak_hold.len() != spectrum.len() {
                         self.peak_hold = vec![f32::NEG_INFINITY; spectrum.len()];
                     }
@@ -664,24 +748,173 @@ impl RustSdrApp {
     // WATERFALL PLACEHOLDER
     // ---------------------------------------------------------
 
-    fn waterfall_panel(&self, ui: &mut egui::Ui) {
-        ui.heading("Waterfall");
+    fn waterfall_panel(&mut self, ui: &mut egui::Ui) {
+        if self.waterfall_render_min_dbfs != self.min_dbfs
+            || self.waterfall_render_max_dbfs != self.max_dbfs
+        {
+            self.upload_waterfall_texture(ui.ctx());
+        }
+
+        ui.horizontal(|ui| {
+            ui.heading("Waterfall");
+
+            ui.label("Newest data at bottom");
+
+            if ui.button("Clear Waterfall").clicked() {
+                self.clear_waterfall(ui.ctx());
+            }
+        });
 
         let (response, painter) = ui.allocate_painter(
-            egui::vec2(ui.available_width(), 120.0),
+            egui::vec2(ui.available_width(), WATERFALL_HEIGHT as f32),
             egui::Sense::hover(),
         );
 
-        painter.rect_filled(response.rect, 4.0, egui::Color32::from_rgb(12, 19, 29));
+        let rect = response.rect;
 
-        painter.text(
-            response.rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Waterfall visualization — next milestone",
-            egui::FontId::proportional(14.0),
-            egui::Color32::GRAY,
-        );
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 19, 29));
+
+        if let Some(texture) = &self.waterfall_texture {
+            let full_bin_count = self
+                .spectrum
+                .as_ref()
+                .map(Spectrum::len)
+                .unwrap_or(FFT_SIZE);
+
+            let visible_bins = ((full_bin_count as f32 / self.zoom_factor).round() as usize)
+                .clamp(2, full_bin_count);
+
+            let maximum_start = full_bin_count - visible_bins;
+            let centered_start = maximum_start as f32 / 2.0;
+            let pan_offset = self.pan_position.clamp(-1.0, 1.0) * centered_start;
+
+            let start_index = (centered_start + pan_offset)
+                .round()
+                .clamp(0.0, maximum_start as f32) as usize;
+
+            let end_index = start_index + visible_bins;
+
+            // Crop the texture horizontally to match spectrum zoom/pan.
+            let uv = egui::Rect::from_min_max(
+                egui::pos2(start_index as f32 / full_bin_count as f32, 0.0),
+                egui::pos2(end_index as f32 / full_bin_count as f32, 1.0),
+            );
+
+            painter.image(texture.id(), rect, uv, egui::Color32::WHITE);
+        } else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Start the receiver to build waterfall history",
+                egui::FontId::proportional(14.0),
+                egui::Color32::GRAY,
+            );
+        }
+
+        // Frequency scale.
+        ui.horizontal(|ui| {
+            if let Some(spectrum) = &self.spectrum {
+                let count = spectrum.len();
+
+                if count > 1 {
+                    let visible_bins =
+                        ((count as f32 / self.zoom_factor).round() as usize).clamp(2, count);
+
+                    let maximum_start = count - visible_bins;
+                    let centered_start = maximum_start as f32 / 2.0;
+                    let pan_offset = self.pan_position.clamp(-1.0, 1.0) * centered_start;
+
+                    let start_index = (centered_start + pan_offset)
+                        .round()
+                        .clamp(0.0, maximum_start as f32)
+                        as usize;
+
+                    let end_index = start_index + visible_bins;
+
+                    let start_hz = spectrum.frequency_at(start_index).unwrap_or(0.0);
+                    let end_hz = spectrum.frequency_at(end_index - 1).unwrap_or(0.0);
+
+                    ui.label(format!("{:.3} MHz", start_hz / 1_000_000.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(format!("{:.3} MHz", end_hz / 1_000_000.0));
+                    });
+                }
+            } else {
+                ui.label("Frequency history");
+            }
+        });
+
+        // Waterfall intensity legend.
+        ui.horizontal(|ui| {
+            ui.label("Low");
+
+            let legend_width = ui.available_width().max(100.0);
+            let (legend_rect, _) =
+                ui.allocate_exact_size(egui::vec2(legend_width, 10.0), egui::Sense::hover());
+
+            let segments = 64;
+            let segment_width = legend_rect.width() / segments as f32;
+
+            for index in 0..segments {
+                let fraction = index as f32 / (segments - 1) as f32;
+                let color = waterfall_color(
+                    self.min_dbfs + fraction * (self.max_dbfs - self.min_dbfs),
+                    self.min_dbfs,
+                    self.max_dbfs,
+                );
+
+                let segment = egui::Rect::from_min_size(
+                    egui::pos2(
+                        legend_rect.left() + index as f32 * segment_width,
+                        legend_rect.top(),
+                    ),
+                    egui::vec2(segment_width + 1.0, legend_rect.height()),
+                );
+
+                painter.rect_filled(segment, 0.0, color);
+            }
+
+            ui.label("High");
+        });
     }
+}
+
+/// Convert a dBFS value into a waterfall heat-map color.
+fn waterfall_color(dbfs: f32, min_dbfs: f32, max_dbfs: f32) -> egui::Color32 {
+    let range = (max_dbfs - min_dbfs).max(1.0);
+    let value = ((dbfs - min_dbfs) / range).clamp(0.0, 1.0);
+
+    let stops = [
+        (0.00, egui::Color32::from_rgb(3, 5, 18)),
+        (0.20, egui::Color32::from_rgb(15, 25, 110)),
+        (0.42, egui::Color32::from_rgb(0, 160, 220)),
+        (0.65, egui::Color32::from_rgb(20, 210, 120)),
+        (0.82, egui::Color32::from_rgb(245, 220, 35)),
+        (1.00, egui::Color32::from_rgb(245, 45, 25)),
+    ];
+
+    for pair in stops.windows(2) {
+        let (left_position, left_color) = pair[0];
+        let (right_position, right_color) = pair[1];
+
+        if value <= right_position {
+            let t = ((value - left_position) / (right_position - left_position)).clamp(0.0, 1.0);
+
+            let lerp = |a: u8, b: u8| -> u8 {
+                (a as f32 + (b as f32 - a as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+
+            return egui::Color32::from_rgb(
+                lerp(left_color.r(), right_color.r()),
+                lerp(left_color.g(), right_color.g()),
+                lerp(left_color.b(), right_color.b()),
+            );
+        }
+    }
+
+    stops[stops.len() - 1].1
 }
 
 /// Accumulates incoming IQ bytes without shifting the buffer after
