@@ -77,6 +77,12 @@ enum ReceiverCommand {
     Tune(u64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelFilterEdge {
+    Low,
+    High,
+}
+
 #[derive(Debug, Clone)]
 struct FrequencyMarker {
     frequency_hz: u64,
@@ -138,6 +144,11 @@ struct RustSdrApp {
     channel_level_dbfs_x10: Arc<AtomicI32>,
     afc_enabled: Arc<AtomicBool>,
     afc_offset_hz: Arc<AtomicI32>,
+    // Optional experimental RF channel filter. Off by default for A/B testing.
+    channel_filter_enabled: Arc<AtomicBool>,
+    channel_filter_low_hz: Arc<AtomicI32>,
+    channel_filter_high_hz: Arc<AtomicI32>,
+    channel_filter_drag_edge: Option<ChannelFilterEdge>,
 
     error: Option<String>,
 }
@@ -199,6 +210,10 @@ impl RustSdrApp {
             channel_level_dbfs_x10: Arc::new(AtomicI32::new(-1200)),
             afc_enabled: Arc::new(AtomicBool::new(false)),
             afc_offset_hz: Arc::new(AtomicI32::new(0)),
+            channel_filter_enabled: Arc::new(AtomicBool::new(false)),
+            channel_filter_low_hz: Arc::new(AtomicI32::new(-100_000)),
+            channel_filter_high_hz: Arc::new(AtomicI32::new(100_000)),
+            channel_filter_drag_edge: None,
 
             error: None,
         }
@@ -307,6 +322,9 @@ impl RustSdrApp {
         let channel_level_dbfs_x10 = Arc::clone(&self.channel_level_dbfs_x10);
         let afc_enabled = Arc::clone(&self.afc_enabled);
         let afc_offset_hz = Arc::clone(&self.afc_offset_hz);
+        let channel_filter_enabled = Arc::clone(&self.channel_filter_enabled);
+        let channel_filter_low_hz = Arc::clone(&self.channel_filter_low_hz);
+        let channel_filter_high_hz = Arc::clone(&self.channel_filter_high_hz);
         self.bfo_frequency_hz.store(0, Ordering::Relaxed);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -350,6 +368,9 @@ impl RustSdrApp {
                 channel_level_dbfs_x10,
                 afc_enabled,
                 afc_offset_hz,
+                channel_filter_enabled,
+                channel_filter_low_hz,
+                channel_filter_high_hz,
                 &tx,
             );
 
@@ -832,6 +853,65 @@ impl RustSdrApp {
 
     fn receiver_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Receiver Configuration");
+
+        // Independent, optional IQ-domain channel filter. The raw spectrum remains
+        // unfiltered so the user can compare the selected passband against the RF view.
+        ui.group(|ui| {
+            let mut enabled = self.channel_filter_enabled.load(Ordering::Relaxed);
+            if ui.checkbox(&mut enabled, "Enable experimental channel filter").changed() {
+                self.channel_filter_enabled.store(enabled, Ordering::Relaxed);
+            }
+
+            let mut low = self.channel_filter_low_hz.load(Ordering::Relaxed);
+            let mut high = self.channel_filter_high_hz.load(Ordering::Relaxed);
+            let bandwidth = (high - low).max(0) as f32 / 1_000.0;
+            let selected_preset = [12.5_f32, 25.0, 50.0, 100.0, 150.0, 200.0, 300.0, 500.0, 1_000.0, 1_500.0]
+                .iter()
+                .find(|preset| (bandwidth - **preset).abs() < 0.6);
+            let preset_label = selected_preset
+                .map(|value| format!("{value} kHz"))
+                .unwrap_or_else(|| "Custom".to_string());
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Channel bandwidth:");
+                egui::ComboBox::from_id_salt("rf_channel_bandwidth")
+                    .selected_text(preset_label)
+                    .show_ui(ui, |ui| {
+                        for (khz, label) in [
+                            (12_500, "12.5 kHz"),
+                            (25_000, "25 kHz"),
+                            (50_000, "50 kHz"),
+                            (100_000, "100 kHz"),
+                            (150_000, "150 kHz"),
+                            (200_000, "200 kHz"),
+                            (300_000, "300 kHz"),
+                            (500_000, "500 kHz"),
+                            (1_000_000, "1 MHz"),
+                            (1_500_000, "1.5 MHz"),
+                        ] {
+                            if ui.selectable_label((high - low) == khz, label).clicked() {
+                                low = -(khz / 2);
+                                high = khz / 2;
+                                self.channel_filter_low_hz.store(low, Ordering::Relaxed);
+                                self.channel_filter_high_hz.store(high, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                ui.label(format!("{:.1} kHz", bandwidth));
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Low edge: {:+.1} kHz", low as f32 / 1_000.0));
+                ui.label(format!("High edge: {:+.1} kHz", high as f32 / 1_000.0));
+                if ui.button("Reset edges").clicked() {
+                    low = -100_000;
+                    high = 100_000;
+                    self.channel_filter_low_hz.store(low, Ordering::Relaxed);
+                    self.channel_filter_high_hz.store(high, Ordering::Relaxed);
+                }
+            });
+            ui.small("Drag either filter edge on the spectrum. The filter affects demodulated audio only; spectrum and waterfall remain raw for A/B comparison.");
+        });
 
         // DragValue accepts direct keyboard entry and mouse-wheel increments.
         // Keep it live while receiving so the user can tune without stopping.
@@ -1316,7 +1396,7 @@ impl RustSdrApp {
 
         let (response, painter) = ui.allocate_painter(
             egui::vec2(ui.available_width(), self.spectrum_plot_height),
-            egui::Sense::click(),
+            egui::Sense::click_and_drag(),
         );
 
         let rect = response.rect;
@@ -1412,6 +1492,103 @@ impl RustSdrApp {
 
                     plot.left() + relative * plot.width()
                 };
+
+                let first_visible_hz = spectrum.frequency_at(start_index).unwrap_or(0.0);
+                let last_visible_hz = spectrum.frequency_at(end_index - 1).unwrap_or(0.0);
+                let frequency_to_x = |frequency_hz: f64| -> Option<f32> {
+                    if frequency_hz < first_visible_hz || frequency_hz > last_visible_hz {
+                        return None;
+                    }
+                    let fraction = ((frequency_hz - first_visible_hz)
+                        / (last_visible_hz - first_visible_hz).max(1.0))
+                        as f32;
+                    Some(plot.left() + fraction * plot.width())
+                };
+
+                let tuned_center_hz = self.config.center_frequency.0 as f64;
+                let filter_low_hz =
+                    tuned_center_hz + self.channel_filter_low_hz.load(Ordering::Relaxed) as f64;
+                let filter_high_hz =
+                    tuned_center_hz + self.channel_filter_high_hz.load(Ordering::Relaxed) as f64;
+                let filter_enabled = self.channel_filter_enabled.load(Ordering::Relaxed);
+                let low_x = frequency_to_x(filter_low_hz);
+                let high_x = frequency_to_x(filter_high_hz);
+
+                if let (Some(left), Some(right)) = (low_x, high_x) {
+                    let selection = egui::Rect::from_min_max(
+                        egui::pos2(left.min(right), plot.top()),
+                        egui::pos2(left.max(right), plot.bottom()),
+                    );
+                    painter.rect_filled(
+                        selection,
+                        0.0,
+                        if filter_enabled {
+                            egui::Color32::from_rgba_unmultiplied(40, 145, 230, 35)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(150, 150, 150, 18)
+                        },
+                    );
+                    let edge_color = if filter_enabled {
+                        egui::Color32::from_rgb(80, 180, 255)
+                    } else {
+                        egui::Color32::from_gray(130)
+                    };
+                    for x in [left, right] {
+                        painter.line_segment(
+                            [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                            egui::Stroke::new(2.0, edge_color),
+                        );
+                        painter.circle_filled(egui::pos2(x, plot.top() + 7.0), 4.0, edge_color);
+                    }
+                }
+
+                // Grab the nearest filter edge and move it independently.
+                if response.drag_started() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        let low_distance = low_x.map(|x| (pointer.x - x).abs()).unwrap_or(f32::MAX);
+                        let high_distance =
+                            high_x.map(|x| (pointer.x - x).abs()).unwrap_or(f32::MAX);
+                        self.channel_filter_drag_edge = if low_distance.min(high_distance) <= 10.0 {
+                            Some(if low_distance <= high_distance {
+                                ChannelFilterEdge::Low
+                            } else {
+                                ChannelFilterEdge::High
+                            })
+                        } else {
+                            None
+                        };
+                    }
+                }
+                if response.dragged() {
+                    if let (Some(edge), Some(pointer)) = (
+                        self.channel_filter_drag_edge,
+                        response.interact_pointer_pos(),
+                    ) {
+                        if let Some(frequency) = frequency_at_x(pointer) {
+                            let offset = frequency as i64 - self.config.center_frequency.0 as i64;
+                            let sample_limit =
+                                (self.config.sample_rate.0 as i64 / 2 - 2_500).max(5_000);
+                            let mut low = self.channel_filter_low_hz.load(Ordering::Relaxed) as i64;
+                            let mut high =
+                                self.channel_filter_high_hz.load(Ordering::Relaxed) as i64;
+                            match edge {
+                                ChannelFilterEdge::Low => {
+                                    low = offset.clamp(-sample_limit, high - 5_000);
+                                }
+                                ChannelFilterEdge::High => {
+                                    high = offset.clamp(low + 5_000, sample_limit);
+                                }
+                            }
+                            self.channel_filter_low_hz
+                                .store(low as i32, Ordering::Relaxed);
+                            self.channel_filter_high_hz
+                                .store(high as i32, Ordering::Relaxed);
+                        }
+                    }
+                }
+                if response.drag_stopped() {
+                    self.channel_filter_drag_edge = None;
+                }
 
                 let y_for_db = |db: f32| {
                     let normalized = ((db - min_dbfs) / (max_dbfs - min_dbfs)).clamp(0.0, 1.0);
@@ -1712,6 +1889,42 @@ impl RustSdrApp {
             if let Some(spectrum) = &self.spectrum {
                 let first_frequency = spectrum.frequency_at(start_index).unwrap_or(0.0);
                 let last_frequency = spectrum.frequency_at(end_index - 1).unwrap_or(0.0);
+                let span = (last_frequency - first_frequency).max(1.0);
+                let center = self.config.center_frequency.0 as f64;
+                let low = center + self.channel_filter_low_hz.load(Ordering::Relaxed) as f64;
+                let high = center + self.channel_filter_high_hz.load(Ordering::Relaxed) as f64;
+                if high >= first_frequency && low <= last_frequency {
+                    let x1 = rect.left()
+                        + (((low - first_frequency) / span) as f32).clamp(0.0, 1.0) * rect.width();
+                    let x2 = rect.left()
+                        + (((high - first_frequency) / span) as f32).clamp(0.0, 1.0) * rect.width();
+                    let enabled = self.channel_filter_enabled.load(Ordering::Relaxed);
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x1.min(x2), rect.top()),
+                            egui::pos2(x1.max(x2), rect.bottom()),
+                        ),
+                        0.0,
+                        if enabled {
+                            egui::Color32::from_rgba_unmultiplied(40, 145, 230, 28)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(150, 150, 150, 14)
+                        },
+                    );
+                    let edge_color = if enabled {
+                        egui::Color32::from_rgb(80, 180, 255)
+                    } else {
+                        egui::Color32::from_gray(130)
+                    };
+                    for x in [x1, x2] {
+                        painter.line_segment(
+                            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                            egui::Stroke::new(1.5, edge_color),
+                        );
+                    }
+                }
+                let first_frequency = spectrum.frequency_at(start_index).unwrap_or(0.0);
+                let last_frequency = spectrum.frequency_at(end_index - 1).unwrap_or(0.0);
                 let frequency_span = (last_frequency - first_frequency).max(1.0);
                 for marker in &self.frequency_markers {
                     let frequency = marker.frequency_hz as f64;
@@ -1992,6 +2205,242 @@ impl IqBuffer {
 }
 
 // -------------------------------------------------------------
+// OPTIONAL EXPERIMENTAL IQ CHANNEL FILTER
+// -------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct BiquadCoefficients {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+struct BiquadState {
+    coefficients: BiquadCoefficients,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl BiquadState {
+    fn low_pass(sample_rate_hz: f32, cutoff_hz: f32, q: f32) -> Self {
+        let omega = 2.0 * std::f32::consts::PI * cutoff_hz / sample_rate_hz;
+        let cosine = omega.cos();
+        let alpha = omega.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        let coefficients = BiquadCoefficients {
+            b0: ((1.0 - cosine) * 0.5) / a0,
+            b1: (1.0 - cosine) / a0,
+            b2: ((1.0 - cosine) * 0.5) / a0,
+            a1: (-2.0 * cosine) / a0,
+            a2: (1.0 - alpha) / a0,
+        };
+        Self {
+            coefficients,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        let c = self.coefficients;
+        let output =
+            c.b0 * input + c.b1 * self.x1 + c.b2 * self.x2 - c.a1 * self.y1 - c.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = input;
+        self.y2 = self.y1;
+        self.y1 = output;
+        output
+    }
+
+    fn clear(&mut self) {
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+}
+
+struct ChannelFilter {
+    sample_rate_hz: f32,
+    low_hz: i32,
+    high_hz: i32,
+    nco_cos: f32,
+    nco_sin: f32,
+    step_cos: f32,
+    step_sin: f32,
+    oscillator_count: usize,
+    i_stages: [BiquadState; 2],
+    q_stages: [BiquadState; 2],
+    configured: bool,
+}
+
+impl ChannelFilter {
+    fn new(sample_rate_hz: f32) -> Self {
+        Self {
+            sample_rate_hz,
+            low_hz: i32::MIN,
+            high_hz: i32::MIN,
+            nco_cos: 1.0,
+            nco_sin: 0.0,
+            step_cos: 1.0,
+            step_sin: 0.0,
+            oscillator_count: 0,
+            i_stages: [
+                BiquadState::low_pass(sample_rate_hz, 20_000.0, 0.541_196_1),
+                BiquadState::low_pass(sample_rate_hz, 20_000.0, 1.306_563),
+            ],
+            q_stages: [
+                BiquadState::low_pass(sample_rate_hz, 20_000.0, 0.541_196_1),
+                BiquadState::low_pass(sample_rate_hz, 20_000.0, 1.306_563),
+            ],
+            configured: false,
+        }
+    }
+
+    fn configure(&mut self, low_hz: i32, high_hz: i32) {
+        let half_rate = self.sample_rate_hz * 0.5;
+        let low = (low_hz as f32).clamp(-half_rate + 2_500.0, half_rate - 5_000.0);
+        let high = (high_hz as f32).clamp(low + 5_000.0, half_rate - 2_500.0);
+        let bandwidth = (high - low).clamp(5_000.0, self.sample_rate_hz - 10_000.0);
+        let center = (low + high) * 0.5;
+        // The 0.42 factor leaves a transition margin before the selected edges.
+        let cutoff = (bandwidth * 0.42).clamp(1_000.0, self.sample_rate_hz * 0.45);
+        self.i_stages = [
+            BiquadState::low_pass(self.sample_rate_hz, cutoff, 0.541_196_1),
+            BiquadState::low_pass(self.sample_rate_hz, cutoff, 1.306_563),
+        ];
+        self.q_stages = [
+            BiquadState::low_pass(self.sample_rate_hz, cutoff, 0.541_196_1),
+            BiquadState::low_pass(self.sample_rate_hz, cutoff, 1.306_563),
+        ];
+        let increment = 2.0 * std::f32::consts::PI * center / self.sample_rate_hz;
+        self.step_cos = increment.cos();
+        self.step_sin = increment.sin();
+        self.low_hz = low_hz;
+        self.high_hz = high_hz;
+        self.nco_cos = 1.0;
+        self.nco_sin = 0.0;
+        self.oscillator_count = 0;
+        self.configured = true;
+    }
+
+    fn process_iq_u8(&mut self, input: &[u8], low_hz: i32, high_hz: i32) -> Vec<u8> {
+        if input.len() < 2 {
+            return input.to_vec();
+        }
+        if !self.configured || self.low_hz != low_hz || self.high_hz != high_hz {
+            self.configure(low_hz, high_hz);
+        }
+
+        let mut output = Vec::with_capacity(input.len());
+        for pair in input.chunks_exact(2) {
+            let i = (pair[0] as f32 - 127.5) / 127.5;
+            let q = (pair[1] as f32 - 127.5) / 127.5;
+            let cosine = self.nco_cos;
+            let sine = self.nco_sin;
+
+            // Shift the selected passband midpoint to DC before low-pass filtering.
+            let mut filtered_i = i * cosine + q * sine;
+            let mut filtered_q = q * cosine - i * sine;
+            for stage in &mut self.i_stages {
+                filtered_i = stage.process(filtered_i);
+            }
+            for stage in &mut self.q_stages {
+                filtered_q = stage.process(filtered_q);
+            }
+
+            let next_cos = cosine * self.step_cos - sine * self.step_sin;
+            let next_sin = sine * self.step_cos + cosine * self.step_sin;
+            self.nco_cos = next_cos;
+            self.nco_sin = next_sin;
+            self.oscillator_count += 1;
+            if self.oscillator_count >= 4096 {
+                let magnitude = (self.nco_cos * self.nco_cos + self.nco_sin * self.nco_sin).sqrt();
+                if magnitude > 0.0 {
+                    self.nco_cos /= magnitude;
+                    self.nco_sin /= magnitude;
+                }
+                self.oscillator_count = 0;
+            }
+
+            output.push((filtered_i.mul_add(127.5, 127.5).round().clamp(0.0, 255.0)) as u8);
+            output.push((filtered_q.mul_add(127.5, 127.5).round().clamp(0.0, 255.0)) as u8);
+        }
+        output
+    }
+
+    fn reset(&mut self) {
+        self.nco_cos = 1.0;
+        self.nco_sin = 0.0;
+        self.oscillator_count = 0;
+        for stage in self.i_stages.iter_mut().chain(self.q_stages.iter_mut()) {
+            stage.clear();
+        }
+    }
+
+    fn reset_if_disabled(&mut self) {
+        if self.configured {
+            self.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod channel_filter_tests {
+    use super::ChannelFilter;
+
+    #[test]
+    fn preserves_iq_pair_count_and_output_range() {
+        let mut filter = ChannelFilter::new(2_400_000.0);
+        let input = vec![128_u8; 4096];
+        let output = filter.process_iq_u8(&input, -100_000, 100_000);
+        assert_eq!(output.len(), input.len());
+        assert!(output.iter().any(|sample| *sample != 0));
+    }
+
+    #[test]
+    fn reconfigures_for_asymmetric_edges() {
+        let mut filter = ChannelFilter::new(2_400_000.0);
+        let input = vec![128_u8; 2048];
+        let _ = filter.process_iq_u8(&input, -40_000, 120_000);
+        assert_eq!(filter.low_hz, -40_000);
+        assert_eq!(filter.high_hz, 120_000);
+    }
+
+    #[test]
+    fn attenuates_a_tone_outside_the_selected_channel() {
+        let sample_rate = 2_400_000.0_f32;
+        let mut filter = ChannelFilter::new(sample_rate);
+        let mut input = Vec::with_capacity(48_000 * 2);
+        for n in 0..48_000 {
+            let phase = 2.0 * std::f32::consts::PI * 100_000.0 * n as f32 / sample_rate;
+            let i = 0.5 * phase.cos();
+            let q = 0.5 * phase.sin();
+            input.push((127.5 + 127.5 * i).round() as u8);
+            input.push((127.5 + 127.5 * q).round() as u8);
+        }
+        let output = filter.process_iq_u8(&input, -25_000, 25_000);
+        let rms = output
+            .chunks_exact(2)
+            .skip(5_000)
+            .map(|pair| {
+                let i = (pair[0] as f32 - 127.5) / 127.5;
+                let q = (pair[1] as f32 - 127.5) / 127.5;
+                i * i + q * q
+            })
+            .sum::<f32>()
+            / (output.len() / 2 - 5_000) as f32;
+        assert!(rms.sqrt() < 0.08, "out-of-band RMS was {}", rms.sqrt());
+    }
+}
+
+// -------------------------------------------------------------
 // BACKGROUND RECEIVER WORKER
 // -------------------------------------------------------------
 
@@ -2018,6 +2467,9 @@ fn run_receiver(
     channel_level_dbfs_x10: Arc<AtomicI32>,
     afc_enabled: Arc<AtomicBool>,
     afc_offset_hz: Arc<AtomicI32>,
+    channel_filter_enabled: Arc<AtomicBool>,
+    channel_filter_low_hz: Arc<AtomicI32>,
+    channel_filter_high_hz: Arc<AtomicI32>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     println!(
@@ -2079,6 +2531,7 @@ fn run_receiver(
     let mut afc_correction_hz = 0_i64;
     let mut afc_smoothed_offset_hz = 0.0_f32;
     let mut afc_last_update = Instant::now();
+    let mut channel_filter = ChannelFilter::new(config.sample_rate.0 as f32);
 
     let mut processed_frames = 0_u64;
     let mut total_processing_time = Duration::ZERO;
@@ -2108,6 +2561,7 @@ fn run_receiver(
                     if let Some(demodulator) = &mut ssb_demodulator {
                         demodulator.reset();
                     }
+                    channel_filter.reset();
                     if let Ok(mut queue) = audio_queue.lock() {
                         queue.clear();
                     }
@@ -2194,10 +2648,21 @@ fn run_receiver(
         was_audio_enabled = audio_now_enabled;
 
         if audio_now_enabled {
+            let filtered_iq;
+            let audio_iq = if channel_filter_enabled.load(Ordering::Relaxed) {
+                let low = channel_filter_low_hz.load(Ordering::Relaxed);
+                let high = channel_filter_high_hz.load(Ordering::Relaxed);
+                filtered_iq = channel_filter.process_iq_u8(&chunk, low, high);
+                filtered_iq.as_slice()
+            } else {
+                channel_filter.reset_if_disabled();
+                chunk.as_slice()
+            };
+
             let audio_result = if let Some(demodulator) = &mut wfm_demodulator {
-                demodulator.process_iq_u8(&chunk)
+                demodulator.process_iq_u8(audio_iq)
             } else if let Some(demodulator) = &mut nfm_demodulator {
-                demodulator.process_iq_u8(&chunk)
+                demodulator.process_iq_u8(audio_iq)
             } else if let Some(demodulator) = &mut am_demodulator {
                 let detection_mode = if am_sync_detection_enabled.load(Ordering::Relaxed) {
                     AmDetectionMode::Synchronous
@@ -2206,11 +2671,11 @@ fn run_receiver(
                 };
                 demodulator.set_detection_mode(detection_mode);
                 demodulator.set_agc_enabled(am_agc_enabled.load(Ordering::Relaxed));
-                demodulator.process_iq_u8(&chunk)
+                demodulator.process_iq_u8(audio_iq)
             } else if let Some(demodulator) = &mut ssb_demodulator {
                 demodulator.set_bfo_frequency_hz(bfo_frequency_hz.load(Ordering::Relaxed) as f32);
                 demodulator.set_agc_enabled(ssb_agc_enabled.load(Ordering::Relaxed));
-                demodulator.process_iq_u8(&chunk)
+                demodulator.process_iq_u8(audio_iq)
             } else {
                 Ok(Vec::new())
             };

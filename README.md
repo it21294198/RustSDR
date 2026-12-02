@@ -1,36 +1,30 @@
-# RustSDR AM completion update
+# RustSDR optional channel bandwidth filter
+
+This update adds an optional Airspy-style, software channel filter to the existing RustSDR app.
 
 ## Files
-- `am.rs` — replace `crates/rustsdr-dsp/src/am.rs`
-- `main.rs` — replace `crates/rustsdr-app/src/main.rs`
 
-## Required export change
-In `crates/rustsdr-dsp/src/lib.rs`, replace the existing AM re-export:
+Replace:
 
-```rust
-pub use am::AmDemodulator;
-```
+`crates/rustsdr-app/src/main.rs`
 
-with:
+with the `main.rs` included in this package.
 
-```rust
-pub use am::{AmBandwidth, AmDemodulator, AmDetectionMode};
-```
+No Cargo dependencies or workspace manifest changes are required. The code uses the existing `egui`, `std`, and atomic types already used by the app.
 
-Keep the existing `pub mod am;` declaration.
+## Behaviour
 
-## AM features added
-- Selectable channel bandwidth: 5, 6, 8, 10 and 12 kHz.
-- Audio AGC with smoothed RMS tracking, fast gain reduction and slower recovery.
-- Synchronous AM detector using a narrow-band carrier tracking loop.
-- Existing envelope detector retained as the default and selectable fallback.
-- AM controls are integrated into the existing receiver configuration panel.
-- Bandwidth is selected before starting the receiver; detector and AGC can be toggled live.
-
-## Notes
-The synchronous detector is a practical first carrier-recovery implementation, not a fully validated broadcast-grade PLL. For best results, tune the AM carrier close to the receiver centre frequency and compare envelope and synchronous modes on a known AM station. The channel bandwidth is the approximate full occupied width.
+- `Enable experimental channel filter` is OFF by default.
+- Presets: 12.5, 25, 50, 100, 150, 200, 300, 500 kHz, 1 MHz, and 1.5 MHz.
+- The lower and upper edges are independently draggable on the spectrum plot.
+- The selected region and edges are also drawn on the waterfall.
+- The filter is applied to the IQ data sent to the selected demodulator/audio path.
+- The spectrum and waterfall continue to display the original, unfiltered IQ stream. This is intentional, so filtered and unfiltered RF can be compared visually while testing.
+- The filter is a software complex channel filter: it shifts the midpoint of the selected band to DC and applies a cascaded 4th-order Butterworth low-pass to I and Q.
+- Changing either edge reconfigures the filter live. A minimum 5 kHz passband is enforced.
 
 ## Build and test
+
 From the workspace root:
 
 ```bash
@@ -40,4 +34,22 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-I could not compile against your local workspace in this environment. Run these commands locally and share any compiler/test output so the integration can be corrected against your exact crate versions.
+The source has not been compiled in this environment because a Rust toolchain/workspace is not available here. Treat this as an integration update to compile and validate locally.
+
+## Suggested A/B test
+
+1. Start the RTL-SDR at 2.4 MS/s and tune to a known station.
+2. Start audio output.
+3. Leave `Enable experimental channel filter` unchecked and listen.
+4. Enable it and compare the audio.
+5. Try 150–200 kHz for WFM, 25–50 kHz for NFM, and wider/narrower values as appropriate for AM/SSB.
+6. Drag the blue lower/upper edges around the desired channel and listen for adjacent-channel rejection.
+7. Disable the checkbox to return to the original unfiltered demodulator input.
+
+## Important limitations
+
+- This is a software DSP filter, not the RTL-SDR tuner hardware IF filter.
+- The bandwidth values are nominal passband selections; the Butterworth response has gradual skirts, not brick-wall edges.
+- It affects demodulated audio only. The spectrum, waterfall, RF channel-level meter, and hardware stream remain unfiltered reference views.
+- Use the 2.4 MS/s sample rate for the current audio demodulators, as required by the existing receiver implementation.
+- The implementation should be validated on real WFM/NFM/AM/SSB signals. In particular, compare audio quality and CPU use with the filter enabled at narrow bandwidths.
