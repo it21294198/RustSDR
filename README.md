@@ -1,27 +1,37 @@
-# RustSDR — FM Automatic Frequency Control (AFC)
-
-This update builds on the RF channel-level meter / RF squelch bundle and preserves the existing CW, SSB, BFO, AGC, audio squelch, RF squelch, and resizable spectrum/waterfall UI.
-
-## New feature
-
-- Live AFC toggle for WFM and NFM.
-- Estimates residual frequency offset from mean instantaneous IQ phase increments.
-- Removes per-chunk I/Q mean to reduce DC-offset influence.
-- Smooths the estimate, then adjusts the RTL-SDR tuner at most every 250 ms.
-- Limits each correction step to 500 Hz and total correction to ±25 kHz.
-- Displays estimated residual offset in Hz.
-- Manual tuning resets AFC correction and its estimate.
-- AFC is disabled by default and is unavailable for AM, SSB, and CW.
-
-## Important limitations
-
-This is a first-pass AFC intended for FM channels. FM program audio can have a non-zero short-window average frequency deviation, and weak signals/noise can corrupt phase-based estimates. The smoothing, deadband, update interval, and correction limits reduce but do not eliminate this risk. If the displayed offset wanders or the station drifts, turn AFC off. Do not use it as a calibrated frequency reference. The implementation has not been validated against live RF captures.
+# RustSDR AM completion update
 
 ## Files
+- `am.rs` — replace `crates/rustsdr-dsp/src/am.rs`
+- `main.rs` — replace `crates/rustsdr-app/src/main.rs`
 
-Replace `crates/rustsdr-app/src/main.rs`. The included `crates/rustsdr-dsp/src/ssb.rs` is unchanged and is present only to keep the update bundle consistent with the previous release. No `lib.rs` changes are needed.
+## Required export change
+In `crates/rustsdr-dsp/src/lib.rs`, replace the existing AM re-export:
+
+```rust
+pub use am::AmDemodulator;
+```
+
+with:
+
+```rust
+pub use am::{AmBandwidth, AmDemodulator, AmDetectionMode};
+```
+
+Keep the existing `pub mod am;` declaration.
+
+## AM features added
+- Selectable channel bandwidth: 5, 6, 8, 10 and 12 kHz.
+- Audio AGC with smoothed RMS tracking, fast gain reduction and slower recovery.
+- Synchronous AM detector using a narrow-band carrier tracking loop.
+- Existing envelope detector retained as the default and selectable fallback.
+- AM controls are integrated into the existing receiver configuration panel.
+- Bandwidth is selected before starting the receiver; detector and AGC can be toggled live.
+
+## Notes
+The synchronous detector is a practical first carrier-recovery implementation, not a fully validated broadcast-grade PLL. For best results, tune the AM carrier close to the receiver centre frequency and compare envelope and synchronous modes on a known AM station. The channel bandwidth is the approximate full occupied width.
 
 ## Build and test
+From the workspace root:
 
 ```bash
 cargo fmt --all
@@ -30,4 +40,4 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-The source archive is generated from the previous RF S-meter update. The AFC helper includes synthetic-tone unit tests. The complete workspace has not been compiled in this environment; run the commands above locally before using the feature.
+I could not compile against your local workspace in this environment. Run these commands locally and share any compiler/test output so the integration can be corrected against your exact crate versions.

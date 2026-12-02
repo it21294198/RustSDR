@@ -11,8 +11,8 @@ use eframe::egui;
 
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
 use rustsdr_dsp::{
-    AmDemodulator, NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, SsbBandwidth,
-    SsbDemodulator, SsbSideband, WfmDemodulator,
+    AmBandwidth, AmDemodulator, AmDetectionMode, NfmBandwidth, NfmDemodulator, Spectrum,
+    SpectrumProcessor, SsbBandwidth, SsbDemodulator, SsbSideband, WfmDemodulator,
 };
 use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
@@ -89,6 +89,7 @@ struct RustSdrApp {
     state: ReceiverState,
     demodulation_mode: DemodulationMode,
     nfm_bandwidth: NfmBandwidth,
+    am_bandwidth: AmBandwidth,
     ssb_bandwidth: SsbBandwidth,
 
     devices: Vec<SdrDeviceInfo>,
@@ -128,6 +129,8 @@ struct RustSdrApp {
     // Shared with the receiver worker so BFO changes take effect live.
     bfo_frequency_hz: Arc<AtomicI32>,
     ssb_agc_enabled: Arc<AtomicBool>,
+    am_agc_enabled: Arc<AtomicBool>,
+    am_sync_detection_enabled: Arc<AtomicBool>,
     audio_squelch_enabled: Arc<AtomicBool>,
     audio_squelch_threshold_dbfs: Arc<AtomicI32>,
     rf_squelch_enabled: Arc<AtomicBool>,
@@ -149,6 +152,7 @@ impl RustSdrApp {
             state: ReceiverState::Disconnected,
             demodulation_mode: DemodulationMode::Wfm,
             nfm_bandwidth: NfmBandwidth::Khz12_5,
+            am_bandwidth: AmBandwidth::Khz10,
             ssb_bandwidth: SsbBandwidth::Khz3_0,
 
             devices: Vec::new(),
@@ -186,6 +190,8 @@ impl RustSdrApp {
             audio_output_sample_rate: FM_AUDIO_SAMPLE_RATE,
             bfo_frequency_hz: Arc::new(AtomicI32::new(0)),
             ssb_agc_enabled: Arc::new(AtomicBool::new(true)),
+            am_agc_enabled: Arc::new(AtomicBool::new(true)),
+            am_sync_detection_enabled: Arc::new(AtomicBool::new(false)),
             audio_squelch_enabled: Arc::new(AtomicBool::new(false)),
             audio_squelch_threshold_dbfs: Arc::new(AtomicI32::new(-50)),
             rf_squelch_enabled: Arc::new(AtomicBool::new(false)),
@@ -281,6 +287,7 @@ impl RustSdrApp {
         let config = self.config;
         let demodulation_mode = self.demodulation_mode;
         let nfm_bandwidth = self.nfm_bandwidth;
+        let am_bandwidth = self.am_bandwidth;
         let ssb_bandwidth = if demodulation_mode == DemodulationMode::Cw {
             SsbBandwidth::CwNarrow
         } else {
@@ -291,6 +298,8 @@ impl RustSdrApp {
         let audio_queue = Arc::clone(&self.audio_queue);
         let bfo_frequency_hz = Arc::clone(&self.bfo_frequency_hz);
         let ssb_agc_enabled = Arc::clone(&self.ssb_agc_enabled);
+        let am_agc_enabled = Arc::clone(&self.am_agc_enabled);
+        let am_sync_detection_enabled = Arc::clone(&self.am_sync_detection_enabled);
         let audio_squelch_enabled = Arc::clone(&self.audio_squelch_enabled);
         let audio_squelch_threshold_dbfs = Arc::clone(&self.audio_squelch_threshold_dbfs);
         let rf_squelch_enabled = Arc::clone(&self.rf_squelch_enabled);
@@ -324,6 +333,7 @@ impl RustSdrApp {
                 config,
                 demodulation_mode,
                 nfm_bandwidth,
+                am_bandwidth,
                 ssb_bandwidth,
                 worker_stop,
                 command_rx,
@@ -331,6 +341,8 @@ impl RustSdrApp {
                 audio_queue,
                 bfo_frequency_hz,
                 ssb_agc_enabled,
+                am_agc_enabled,
+                am_sync_detection_enabled,
                 audio_squelch_enabled,
                 audio_squelch_threshold_dbfs,
                 rf_squelch_enabled,
@@ -907,6 +919,29 @@ impl RustSdrApp {
                 });
             }
 
+            if self.demodulation_mode == DemodulationMode::Am {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("AM channel bandwidth:");
+                    egui::ComboBox::from_id_salt("am_bandwidth")
+                        .selected_text(self.am_bandwidth.label())
+                        .show_ui(ui, |ui| {
+                            for bandwidth in [
+                                AmBandwidth::Khz5,
+                                AmBandwidth::Khz6,
+                                AmBandwidth::Khz8,
+                                AmBandwidth::Khz10,
+                                AmBandwidth::Khz12,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.am_bandwidth,
+                                    bandwidth,
+                                    bandwidth.label(),
+                                );
+                            }
+                        });
+                });
+            }
+
             ui.horizontal(|ui| {
                 ui.label("Sample rate:");
 
@@ -1041,6 +1076,28 @@ impl RustSdrApp {
             ui.label(format!("Estimated residual offset: {offset:+} Hz"));
         });
         ui.small("AFC is available for WFM/NFM. It slowly corrects tuner offset (up to ±25 kHz); disable it if tuning drifts on weak or unusual signals.");
+
+        // AM detector selection and audio AGC are live controls.
+        if self.demodulation_mode == DemodulationMode::Am {
+            let mut synchronous = self.am_sync_detection_enabled.load(Ordering::Relaxed);
+            if ui
+                .checkbox(&mut synchronous, "Synchronous AM detection")
+                .changed()
+            {
+                self.am_sync_detection_enabled
+                    .store(synchronous, Ordering::Relaxed);
+            }
+            ui.small("Coherent carrier tracking can reduce fading distortion when the AM carrier is stable and tuned near the channel centre.");
+
+            let mut agc_enabled = self.am_agc_enabled.load(Ordering::Relaxed);
+            if ui
+                .checkbox(&mut agc_enabled, "AM audio AGC (automatic volume)")
+                .changed()
+            {
+                self.am_agc_enabled.store(agc_enabled, Ordering::Relaxed);
+            }
+            ui.small("AM AGC stabilizes audio volume using smoothed RMS level control.");
+        }
 
         // SSB AGC can be toggled live while the receiver is running.
         if matches!(
@@ -1944,6 +2001,7 @@ fn run_receiver(
     config: ReceiverConfig,
     demodulation_mode: DemodulationMode,
     nfm_bandwidth: NfmBandwidth,
+    am_bandwidth: AmBandwidth,
     ssb_bandwidth: SsbBandwidth,
     stop: Arc<AtomicBool>,
     command_rx: Receiver<ReceiverCommand>,
@@ -1951,6 +2009,8 @@ fn run_receiver(
     audio_queue: Arc<Mutex<VecDeque<f32>>>,
     bfo_frequency_hz: Arc<AtomicI32>,
     ssb_agc_enabled: Arc<AtomicBool>,
+    am_agc_enabled: Arc<AtomicBool>,
+    am_sync_detection_enabled: Arc<AtomicBool>,
     audio_squelch_enabled: Arc<AtomicBool>,
     audio_squelch_threshold_dbfs: Arc<AtomicI32>,
     rf_squelch_enabled: Arc<AtomicBool>,
@@ -1987,7 +2047,10 @@ fn run_receiver(
         };
     let mut am_demodulator =
         if config.sample_rate.0 == 2_400_000 && demodulation_mode == DemodulationMode::Am {
-            Some(AmDemodulator::new(config.sample_rate.0 as f32)?)
+            Some(AmDemodulator::with_bandwidth(
+                config.sample_rate.0 as f32,
+                am_bandwidth,
+            )?)
         } else {
             None
         };
@@ -2136,6 +2199,13 @@ fn run_receiver(
             } else if let Some(demodulator) = &mut nfm_demodulator {
                 demodulator.process_iq_u8(&chunk)
             } else if let Some(demodulator) = &mut am_demodulator {
+                let detection_mode = if am_sync_detection_enabled.load(Ordering::Relaxed) {
+                    AmDetectionMode::Synchronous
+                } else {
+                    AmDetectionMode::Envelope
+                };
+                demodulator.set_detection_mode(detection_mode);
+                demodulator.set_agc_enabled(am_agc_enabled.load(Ordering::Relaxed));
                 demodulator.process_iq_u8(&chunk)
             } else if let Some(demodulator) = &mut ssb_demodulator {
                 demodulator.set_bfo_frequency_hz(bfo_frequency_hz.load(Ordering::Relaxed) as f32);
@@ -2215,7 +2285,7 @@ fn run_receiver(
             let channel_bandwidth_hz = match demodulation_mode {
                 DemodulationMode::Wfm => 180_000.0,
                 DemodulationMode::Nfm => nfm_bandwidth.channel_bandwidth_hz() as f64,
-                DemodulationMode::Am => 10_000.0,
+                DemodulationMode::Am => am_bandwidth.hz() as f64,
                 DemodulationMode::SsbUsb | DemodulationMode::SsbLsb => 6_000.0,
                 DemodulationMode::Cw => 1_000.0,
             };

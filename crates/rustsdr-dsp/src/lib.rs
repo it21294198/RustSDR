@@ -6,7 +6,7 @@ use std::sync::Arc;
 pub mod am;
 pub mod nfm;
 pub mod wfm;
-pub use am::AmDemodulator;
+pub use am::{AmBandwidth, AmDemodulator, AmDetectionMode};
 pub use nfm::{NfmBandwidth, NfmDemodulator};
 pub use wfm::WfmDemodulator;
 pub mod ssb;
