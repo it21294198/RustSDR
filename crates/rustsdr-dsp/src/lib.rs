@@ -2,6 +2,8 @@ use num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::f32::consts::PI;
 use std::sync::Arc;
+pub mod wfm;
+pub use wfm::WfmDemodulator;
 
 /// Frequency-domain representation of an IQ sample buffer.
 #[derive(Debug, Clone)]
@@ -13,9 +15,6 @@ pub struct Spectrum {
 }
 
 /// Reusable FFT processor.
-///
-/// The FFT plan and Hann window are created once and reused for every frame.
-/// The internal FFT buffer is also reused.
 pub struct SpectrumProcessor {
     fft_size: usize,
     fft: Arc<dyn Fft<f32>>,
@@ -29,20 +28,15 @@ impl SpectrumProcessor {
         if fft_size < 2 {
             return Err("FFT size must be at least 2".into());
         }
-
         if fft_size % 2 != 0 {
             return Err("FFT size must be even".into());
         }
 
-        // Create the FFT plan once.
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(fft_size);
-
-        // Precompute the Hann window once.
         let window: Vec<f32> = (0..fft_size)
             .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (fft_size - 1) as f32).cos()))
             .collect();
-
         let window_sum = window.iter().sum();
 
         Ok(Self {
@@ -58,9 +52,6 @@ impl SpectrumProcessor {
         self.fft_size
     }
 
-    /// Process raw RTL-SDR unsigned 8-bit interleaved IQ data.
-    ///
-    /// Input layout: I0, Q0, I1, Q1, ...
     pub fn process_iq_u8(
         &mut self,
         iq_bytes: &[u8],
@@ -74,26 +65,20 @@ impl SpectrumProcessor {
                 iq_bytes.len()
             ));
         }
-
         if sample_rate_hz <= 0.0 {
             return Err("Sample rate must be positive".into());
         }
 
-        // Convert unsigned 8-bit IQ directly into the reusable FFT buffer.
-        // Apply the precomputed Hann window during conversion.
         for (index, pair) in iq_bytes.chunks_exact(2).enumerate() {
             let i = (pair[0] as f32 - 127.5) / 127.5;
             let q = (pair[1] as f32 - 127.5) / 127.5;
-
             let window = self.window[index];
-
             self.fft_buffer[index] = Complex32::new(i * window, q * window);
         }
 
         self.finish_processing(center_frequency_hz, sample_rate_hz)
     }
 
-    /// Process an existing complex IQ buffer.
     pub fn process_samples(
         &mut self,
         samples: &[Complex32],
@@ -107,7 +92,6 @@ impl SpectrumProcessor {
                 samples.len()
             ));
         }
-
         if sample_rate_hz <= 0.0 {
             return Err("Sample rate must be positive".into());
         }
@@ -124,20 +108,13 @@ impl SpectrumProcessor {
         center_frequency_hz: f64,
         sample_rate_hz: f64,
     ) -> Result<Spectrum, String> {
-        // Reuse the existing FFT buffer.
         self.fft.process(&mut self.fft_buffer);
-
-        // FFT shift and convert magnitudes to dBFS.
         let mut magnitudes_dbfs = Vec::with_capacity(self.fft_size);
 
         for index in 0..self.fft_size {
             let shifted_index = (index + self.fft_size / 2) % self.fft_size;
-
             let magnitude = self.fft_buffer[shifted_index].norm() / self.window_sum;
-
-            let dbfs = 20.0 * magnitude.max(1e-6).log10();
-
-            magnitudes_dbfs.push(dbfs);
+            magnitudes_dbfs.push(20.0 * magnitude.max(1e-6).log10());
         }
 
         Ok(Spectrum {
@@ -149,16 +126,12 @@ impl SpectrumProcessor {
     }
 }
 
-/// Compatibility function for existing callers and tests.
-///
-/// For continuous processing, create one SpectrumProcessor and reuse it.
 pub fn compute_spectrum(
     samples: &[Complex32],
     center_frequency_hz: f64,
     sample_rate_hz: f64,
 ) -> Result<Spectrum, String> {
     let mut processor = SpectrumProcessor::new(samples.len())?;
-
     processor.process_samples(samples, center_frequency_hz, sample_rate_hz)
 }
 
@@ -175,9 +148,7 @@ impl Spectrum {
         if index >= self.len() {
             return None;
         }
-
         let offset = index as f64 - self.len() as f64 / 2.0;
-
         Some(self.center_frequency_hz + offset * self.bin_width_hz)
     }
 
@@ -188,7 +159,6 @@ impl Spectrum {
             .copied()
             .enumerate()
             .max_by(|a, b| a.1.total_cmp(&b.1))?;
-
         Some((index, self.frequency_at(index)?, magnitude))
     }
 }
@@ -209,17 +179,14 @@ mod tests {
         let samples: Vec<Complex32> = (0..n)
             .map(|i| {
                 let phase = 2.0 * PI * tone_bin as f32 * i as f32 / n as f32;
-
                 Complex32::new(amplitude * phase.cos(), amplitude * phase.sin())
             })
             .collect();
 
         let mut processor = SpectrumProcessor::new(n).unwrap();
-
         let spectrum = processor
             .process_samples(&samples, center_frequency, sample_rate)
             .unwrap();
-
         let (peak_index, _, peak_dbfs) = spectrum.peak().unwrap();
 
         assert_eq!(peak_index, n / 2 + tone_bin);
@@ -230,10 +197,7 @@ mod tests {
     fn processes_raw_iq_bytes() {
         let n = 1024;
         let mut processor = SpectrumProcessor::new(n).unwrap();
-
-        // Unsigned IQ bytes representing a constant complex signal.
         let mut iq = Vec::with_capacity(n * 2);
-
         for _ in 0..n {
             iq.push(255);
             iq.push(127);
@@ -242,7 +206,6 @@ mod tests {
         let spectrum = processor
             .process_iq_u8(&iq, 100_000_000.0, 2_400_000.0)
             .unwrap();
-
         assert_eq!(spectrum.len(), n);
         assert!(spectrum.peak().is_some());
     }
@@ -250,9 +213,7 @@ mod tests {
     #[test]
     fn rejects_incorrect_iq_buffer_size() {
         let mut processor = SpectrumProcessor::new(1024).unwrap();
-
         let result = processor.process_iq_u8(&[0; 100], 100_000_000.0, 2_400_000.0);
-
         assert!(result.is_err());
     }
 }

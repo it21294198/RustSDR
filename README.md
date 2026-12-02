@@ -1,28 +1,20 @@
-# RustSDR — Click-to-Tune + Frequency Markers
+# RustSDR: Mono WFM Audio milestone
 
-This update adds click-to-tune, a live cursor frequency readout, user frequency markers, and matching marker lines on the waterfall.
+This update adds first-pass mono wideband-FM broadcast demodulation and native audio playback.
 
-## Files to replace
+## Files
 
-1. Replace `crates/rustsdr-app/src/main.rs` with `rustsdr_main_click_to_tune.rs`.
-2. Replace `crates/rustsdr-hardware/src/backend.rs` with `rustsdr_backend_click_to_tune.rs`.
+Copy these into the existing workspace:
 
-No change is required to `crates/rustsdr-hardware/src/lib.rs` if it already contains:
+- `Cargo.toml` -> workspace root `Cargo.toml`
+- `crates/rustsdr-app/Cargo.toml` -> same path
+- `crates/rustsdr-app/src/main.rs` -> same path
+- `crates/rustsdr-dsp/src/lib.rs` -> same path
+- `crates/rustsdr-dsp/src/wfm.rs` -> new file
 
-```rust
-mod backend;
-pub use backend::{IqStream, RsRtlBackend, SdrBackend};
-```
+The supplied `rustsdr-dsp/src/lib.rs` was retained and extended with the WFM module export.
 
-The workspace dependency should remain:
-
-```toml
-rs-rtl = "0.5.2"
-```
-
-## Build and test
-
-From the workspace root:
+## Build
 
 ```bash
 cargo fmt --all
@@ -31,17 +23,30 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-## How to use
+On macOS, CPAL uses CoreAudio. On Linux, install the development packages required by your distribution's audio backend (commonly ALSA development headers). On Windows, CPAL uses native Windows audio APIs.
 
-- Start the receiver.
-- Move the pointer over the spectrum to see the cursor frequency.
-- Click inside the spectrum plot to tune the RTL-SDR center frequency to that frequency.
-- Click **Add Marker at Cursor** to add a persistent frequency marker.
-- Use **Remove Last Marker** or **Clear Markers** to manage markers.
-- Markers are shown on both the spectrum and waterfall displays.
+## How to listen
 
-## Runtime tuning design
+1. Set the receiver sample rate to **2.400 MS/s**. This initial WFM DSP implementation intentionally requires this rate.
+2. Scan and select your RTL-SDR.
+3. Start the receiver.
+4. Click a strong FM broadcast station on the spectrum to tune it to the center frequency.
+5. Press **Play Audio** in the Receiver Configuration panel.
+6. Adjust macOS system volume or use headphones.
+7. Press **Stop Audio** to mute/stop playback without stopping the spectrum display.
 
-The hardware backend obtains `AsyncReadHandle::control_handle()` after starting the stream. Tuning requests are sent from the GUI to the receiver worker over a channel. The worker calls the stream's `tune()` method between IQ reads, and the rs-rtl control handle changes the tuner frequency without restarting the stream.
+## DSP details and limitations
 
-The displayed center frequency is updated only after the backend accepts the tuning request.
+- Input is interleaved unsigned 8-bit RTL-SDR IQ.
+- The selected station must be tuned near the receiver center frequency; click-to-tune currently centers the station.
+- Channel filtering and decimation: 2.4 MS/s -> 240 kS/s.
+- FM phase discriminator, 75 us de-emphasis, audio low-pass filtering and decimation: 240 kS/s -> 48 kHz.
+- Mono only: no stereo pilot decoding and no RDS.
+- The initial FIR implementation is intended for a first listening test, not a calibrated broadcast receiver.
+- The default audio output device is used. Device selection and a GUI volume control are future improvements.
+- If you change the receiver sample rate away from 2.4 MS/s, WFM demodulator construction will report an error; set it back to 2.4 MS/s for this milestone.
+- The audio queue is bounded to limit latency if the audio callback falls behind.
+
+## Notes
+
+The worker shares incoming IQ data between spectrum processing and WFM audio processing. Audio is processed only while playback is enabled. Tuning resets the demodulator and clears queued audio to avoid carrying samples from the previous station into the new station.

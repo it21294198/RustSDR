@@ -1,14 +1,16 @@
+use std::collections::VecDeque;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
 };
 use std::time::{Duration, Instant};
 
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
-use rustsdr_dsp::{Spectrum, SpectrumProcessor};
+use rustsdr_dsp::{Spectrum, SpectrumProcessor, WfmDemodulator};
 use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
 const FFT_SIZE: usize = 65_536;
@@ -17,6 +19,9 @@ const IQ_FRAME_BYTES: usize = FFT_SIZE * 2;
 const WATERFALL_WIDTH: usize = 512;
 const DEFAULT_WATERFALL_SECONDS: f32 = 5.0;
 const WATERFALL_SECONDS_OPTIONS: [f32; 4] = [2.0, 5.0, 10.0, 20.0];
+
+const FM_AUDIO_SAMPLE_RATE: u32 = 48_000;
+const MAX_AUDIO_QUEUE_SAMPLES: usize = 96_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaterfallPalette {
@@ -83,6 +88,12 @@ struct RustSdrApp {
     frequency_markers: Vec<FrequencyMarker>,
     marker_counter: u32,
 
+    // Mono WFM audio is produced by the receiver worker and consumed by CPAL.
+    audio_enabled: Arc<AtomicBool>,
+    audio_queue: Arc<Mutex<VecDeque<f32>>>,
+    audio_stream: Option<cpal::Stream>,
+    audio_output_sample_rate: u32,
+
     error: Option<String>,
 }
 
@@ -120,6 +131,11 @@ impl RustSdrApp {
             cursor_frequency_hz: None,
             frequency_markers: Vec::new(),
             marker_counter: 0,
+
+            audio_enabled: Arc::new(AtomicBool::new(false)),
+            audio_queue: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIO_QUEUE_SAMPLES))),
+            audio_stream: None,
+            audio_output_sample_rate: FM_AUDIO_SAMPLE_RATE,
 
             error: None,
         }
@@ -207,6 +223,8 @@ impl RustSdrApp {
 
         let config = self.config;
         let backend = Arc::clone(&self.backend);
+        let audio_enabled = Arc::clone(&self.audio_enabled);
+        let audio_queue = Arc::clone(&self.audio_queue);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
@@ -230,6 +248,8 @@ impl RustSdrApp {
                 config,
                 worker_stop,
                 command_rx,
+                audio_enabled,
+                audio_queue,
                 &tx,
             );
 
@@ -271,7 +291,150 @@ impl RustSdrApp {
         });
     }
 
+    fn start_audio(&mut self) {
+        if self.state != ReceiverState::Running {
+            self.error = Some("Start the RTL-SDR receiver before playing audio.".to_string());
+            return;
+        }
+
+        if self.config.sample_rate.0 != 2_400_000 {
+            self.error = Some(
+                "Mono WFM audio currently requires a 2.400 MS/s receiver sample rate.".to_string(),
+            );
+            return;
+        }
+
+        if self.audio_stream.is_some() {
+            return;
+        }
+
+        let host = cpal::default_host();
+        let Some(device) = host.default_output_device() else {
+            self.error = Some("No default audio output device is available.".to_string());
+            return;
+        };
+
+        let supported_config = match device.default_output_config() {
+            Ok(config) => config,
+            Err(error) => {
+                self.error = Some(format!("Could not query audio output: {error}"));
+                return;
+            }
+        };
+
+        let sample_rate = supported_config.sample_rate().0;
+        let channels = supported_config.channels() as usize;
+        let config: cpal::StreamConfig = supported_config.clone().into();
+        let queue = Arc::clone(&self.audio_queue);
+        let sample_format = supported_config.sample_format();
+
+        let stream_result = match sample_format {
+            cpal::SampleFormat::F32 => device.build_output_stream(
+                &config,
+                {
+                    let mut phase = 0.0_f64;
+                    move |data: &mut [f32], _| {
+                        fill_audio_output(data, channels, sample_rate, &queue, &mut phase);
+                    }
+                },
+                |error| eprintln!("[AUDIO] Output stream error: {error}"),
+                None,
+            ),
+            cpal::SampleFormat::I16 => {
+                let queue = Arc::clone(&self.audio_queue);
+                device.build_output_stream(
+                    &config,
+                    {
+                        let mut phase = 0.0_f64;
+                        move |data: &mut [i16], _| {
+                            let mut temporary = vec![0.0_f32; data.len()];
+                            fill_audio_output(
+                                &mut temporary,
+                                channels,
+                                sample_rate,
+                                &queue,
+                                &mut phase,
+                            );
+                            for (output, sample) in data.iter_mut().zip(temporary) {
+                                *output = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                            }
+                        }
+                    },
+                    |error| eprintln!("[AUDIO] Output stream error: {error}"),
+                    None,
+                )
+            }
+            cpal::SampleFormat::U16 => {
+                let queue = Arc::clone(&self.audio_queue);
+                device.build_output_stream(
+                    &config,
+                    {
+                        let mut phase = 0.0_f64;
+                        move |data: &mut [u16], _| {
+                            let mut temporary = vec![0.0_f32; data.len()];
+                            fill_audio_output(
+                                &mut temporary,
+                                channels,
+                                sample_rate,
+                                &queue,
+                                &mut phase,
+                            );
+                            for (output, sample) in data.iter_mut().zip(temporary) {
+                                *output = ((sample.clamp(-1.0, 1.0) * 0.5 + 0.5) * u16::MAX as f32)
+                                    as u16;
+                            }
+                        }
+                    },
+                    |error| eprintln!("[AUDIO] Output stream error: {error}"),
+                    None,
+                )
+            }
+            other => {
+                self.error = Some(format!("Unsupported audio sample format: {other:?}"));
+                return;
+            }
+        };
+
+        match stream_result {
+            Ok(stream) => {
+                if let Err(error) = stream.play() {
+                    self.error = Some(format!("Could not start audio output: {error}"));
+                    return;
+                }
+
+                if let Ok(mut queue) = self.audio_queue.lock() {
+                    queue.clear();
+                }
+
+                self.audio_output_sample_rate = sample_rate;
+                self.audio_enabled.store(true, Ordering::Relaxed);
+                self.audio_stream = Some(stream);
+                self.error = None;
+                println!(
+                    "[AUDIO] WFM audio output started: {} Hz, {} channel(s)",
+                    sample_rate, channels
+                );
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not create audio output stream: {error}"));
+            }
+        }
+    }
+
+    fn stop_audio(&mut self) {
+        self.audio_enabled.store(false, Ordering::Relaxed);
+        self.audio_stream = None;
+
+        if let Ok(mut queue) = self.audio_queue.lock() {
+            queue.clear();
+        }
+
+        println!("[AUDIO] Audio output stopped");
+    }
+
     fn stop_receiver(&mut self) {
+        self.stop_audio();
+
         if let Some(stop_flag) = &self.stop_flag {
             stop_flag.store(true, Ordering::Relaxed);
         }
@@ -422,6 +585,7 @@ impl RustSdrApp {
                     self.error = Some(error);
                 }
                 StreamMessage::Stopped => {
+                    self.stop_audio();
                     self.state = if self.error.is_some() {
                         ReceiverState::Error
                     } else {
@@ -619,6 +783,31 @@ impl RustSdrApp {
                     ui.colored_label(egui::Color32::LIGHT_RED, "Receiver error");
                 }
             }
+        });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("FM audio:");
+
+            if self.audio_stream.is_some() {
+                if ui.button("■ Stop Audio").clicked() {
+                    self.stop_audio();
+                }
+                ui.colored_label(egui::Color32::LIGHT_GREEN, "Playing mono WFM");
+            } else {
+                if ui
+                    .add_enabled(
+                        self.state == ReceiverState::Running,
+                        egui::Button::new("▶ Play Audio"),
+                    )
+                    .clicked()
+                {
+                    self.start_audio();
+                }
+                ui.label("48 kHz mono WFM");
+            }
+
+            ui.label(format!("Output: {} Hz", self.audio_output_sample_rate));
         });
     }
 
@@ -1226,6 +1415,51 @@ impl RustSdrApp {
     }
 }
 
+/// Feed mono 48 kHz samples to the selected native output device.
+/// Linear interpolation adapts the DSP rate to the device's native sample rate.
+fn fill_audio_output(
+    output: &mut [f32],
+    channels: usize,
+    output_sample_rate: u32,
+    queue: &Arc<Mutex<VecDeque<f32>>>,
+    phase: &mut f64,
+) {
+    if channels == 0 || output_sample_rate == 0 {
+        output.fill(0.0);
+        return;
+    }
+
+    let Ok(mut samples) = queue.lock() else {
+        output.fill(0.0);
+        return;
+    };
+
+    let step = FM_AUDIO_SAMPLE_RATE as f64 / output_sample_rate as f64;
+
+    for frame in output.chunks_mut(channels) {
+        while *phase >= 1.0 {
+            if samples.len() > 1 {
+                samples.pop_front();
+                *phase -= 1.0;
+            } else {
+                *phase = 0.0;
+                break;
+            }
+        }
+
+        let current = samples.front().copied().unwrap_or(0.0);
+        let next = samples.get(1).copied().unwrap_or(current);
+        let value =
+            (current as f64 + (next as f64 - current as f64) * (*phase).clamp(0.0, 1.0)) as f32;
+
+        for channel in frame {
+            *channel = value;
+        }
+
+        *phase += step;
+    }
+}
+
 /// Convert a dBFS value into a waterfall heat-map color.
 fn waterfall_color(
     dbfs: f32,
@@ -1339,6 +1573,8 @@ fn run_receiver(
     config: ReceiverConfig,
     stop: Arc<AtomicBool>,
     command_rx: Receiver<ReceiverCommand>,
+    audio_enabled: Arc<AtomicBool>,
+    audio_queue: Arc<Mutex<VecDeque<f32>>>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     println!(
@@ -1351,6 +1587,12 @@ fn run_receiver(
     println!("[HARDWARE] IQ streaming started");
 
     let mut processor = SpectrumProcessor::new(FFT_SIZE)?;
+    let mut wfm_demodulator = if config.sample_rate.0 == 2_400_000 {
+        Some(WfmDemodulator::new(config.sample_rate.0 as f32)?)
+    } else {
+        None
+    };
+    let mut was_audio_enabled = false;
     let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
     let mut current_center_frequency_hz = config.center_frequency.0;
 
@@ -1366,6 +1608,12 @@ fn run_receiver(
                 Ok(ReceiverCommand::Tune(frequency_hz)) => {
                     stream.tune(frequency_hz)?;
                     current_center_frequency_hz = frequency_hz;
+                    if let Some(demodulator) = &mut wfm_demodulator {
+                        demodulator.reset();
+                    }
+                    if let Ok(mut queue) = audio_queue.lock() {
+                        queue.clear();
+                    }
                     let _ = tx.send(StreamMessage::Tuned(frequency_hz));
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1381,6 +1629,32 @@ fn run_receiver(
 
         if chunk.is_empty() {
             continue;
+        }
+
+        let audio_now_enabled = audio_enabled.load(Ordering::Relaxed);
+        if audio_now_enabled && !was_audio_enabled {
+            if let Some(demodulator) = &mut wfm_demodulator {
+                demodulator.reset();
+            }
+        }
+        was_audio_enabled = audio_now_enabled;
+
+        if audio_now_enabled {
+            if let Some(demodulator) = &mut wfm_demodulator {
+                match demodulator.process_iq_u8(&chunk) {
+                    Ok(samples) if !samples.is_empty() => {
+                        if let Ok(mut queue) = audio_queue.lock() {
+                            queue.extend(samples);
+                            if queue.len() > MAX_AUDIO_QUEUE_SAMPLES {
+                                let excess = queue.len() - MAX_AUDIO_QUEUE_SAMPLES;
+                                queue.drain(..excess);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("[AUDIO] WFM DSP error: {error}"),
+                }
+            }
         }
 
         iq_buffer.push(&chunk, IQ_FRAME_BYTES);
@@ -1444,7 +1718,8 @@ fn run_receiver(
         }
     }
 
-    // Stop the hardware stream before returning.
+    // Stop audio production and the hardware stream before returning.
+    audio_enabled.store(false, Ordering::Relaxed);
     stream.stop();
 
     println!("[HARDWARE] IQ streaming stopped");
@@ -1484,6 +1759,9 @@ impl eframe::App for RustSdrApp {
 // Request receiver shutdown when the app is closed.
 impl Drop for RustSdrApp {
     fn drop(&mut self) {
+        self.audio_enabled.store(false, Ordering::Relaxed);
+        self.audio_stream = None;
+
         if let Some(stop_flag) = &self.stop_flag {
             stop_flag.store(true, Ordering::Relaxed);
         }
