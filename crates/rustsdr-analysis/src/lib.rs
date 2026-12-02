@@ -525,7 +525,7 @@ mod tests {
         a.process(&x);
         let y = spec(vec![-30., -20., -10.]);
         let z = a.process(&y);
-        assert!(z.magnitudes_dbfs[0] > -60.0 && z.magnitudes_dbfs[0] < -30.0);
+        assert!(z.magnitudes_dbfs[0] > -60. && z.magnitudes_dbfs[0] < -30.);
         let mut tuned = y.clone();
         tuned.center_frequency_hz += 1e6;
         assert_eq!(a.process(&tuned).magnitudes_dbfs, tuned.magnitudes_dbfs);

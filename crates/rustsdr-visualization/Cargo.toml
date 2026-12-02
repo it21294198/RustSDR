@@ -1,0 +1,8 @@
+[package]
+name = "rustsdr-visualization"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustsdr-dsp = { path = "../rustsdr-dsp" }

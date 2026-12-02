@@ -6,6 +6,10 @@ members = [
     "crates/rustsdr-hardware",
     "crates/rustsdr-recording",
     "crates/rustsdr-analysis",
+    "crates/rustsdr-decoder",
+    "crates/rustsdr-visualization",
+    "crates/rustsdr-channelizer",
+    "crates/rustsdr-scanner",
     "crates/rustsdr-app",
 ]
 

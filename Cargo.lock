@@ -2996,14 +2996,29 @@ dependencies = [
  "eframe",
  "num-complex",
  "rustsdr-analysis",
+ "rustsdr-channelizer",
  "rustsdr-core",
+ "rustsdr-decoder",
  "rustsdr-dsp",
  "rustsdr-hardware",
  "rustsdr-recording",
+ "rustsdr-scanner",
+ "rustsdr-visualization",
+]
+
+[[package]]
+name = "rustsdr-channelizer"
+version = "0.1.0"
+dependencies = [
+ "num-complex",
 ]
 
 [[package]]
 name = "rustsdr-core"
+version = "0.1.0"
+
+[[package]]
+name = "rustsdr-decoder"
 version = "0.1.0"
 
 [[package]]
@@ -3031,6 +3046,22 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rustsdr-scanner"
+version = "0.1.0"
+dependencies = [
+ "rustsdr-dsp",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rustsdr-visualization"
+version = "0.1.0"
+dependencies = [
+ "rustsdr-dsp",
 ]
 
 [[package]]

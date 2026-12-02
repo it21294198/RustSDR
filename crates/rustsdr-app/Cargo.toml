@@ -15,3 +15,7 @@ rustsdr-dsp = { path = "../rustsdr-dsp" }
 rustsdr-recording = { path = "../rustsdr-recording" }
 
 rustsdr-analysis = { path = "../rustsdr-analysis" }
+rustsdr-scanner = { path = "../rustsdr-scanner" }
+rustsdr-channelizer = { path = "../rustsdr-channelizer" }
+rustsdr-visualization = { path = "../rustsdr-visualization" }
+rustsdr-decoder = { path = "../rustsdr-decoder" }
