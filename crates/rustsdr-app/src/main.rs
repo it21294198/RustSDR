@@ -1,7 +1,7 @@
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver, SyncSender, TrySendError},
+    mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
 };
 use std::time::{Duration, Instant};
 
@@ -37,8 +37,19 @@ impl WaterfallPalette {
 
 enum StreamMessage {
     Spectrum(Spectrum),
+    Tuned(u64),
     Error(String),
     Stopped,
+}
+
+enum ReceiverCommand {
+    Tune(u64),
+}
+
+#[derive(Debug, Clone)]
+struct FrequencyMarker {
+    frequency_hz: u64,
+    label: String,
 }
 
 struct RustSdrApp {
@@ -66,7 +77,11 @@ struct RustSdrApp {
     waterfall_render_min_dbfs: f32,
     waterfall_render_max_dbfs: f32,
     stream_receiver: Option<Receiver<StreamMessage>>,
+    tune_sender: Option<Sender<ReceiverCommand>>,
     stop_flag: Option<Arc<AtomicBool>>,
+    cursor_frequency_hz: Option<u64>,
+    frequency_markers: Vec<FrequencyMarker>,
+    marker_counter: u32,
 
     error: Option<String>,
 }
@@ -100,7 +115,11 @@ impl RustSdrApp {
             waterfall_render_min_dbfs: f32::NAN,
             waterfall_render_max_dbfs: f32::NAN,
             stream_receiver: None,
+            tune_sender: None,
             stop_flag: None,
+            cursor_frequency_hz: None,
+            frequency_markers: Vec::new(),
+            marker_counter: 0,
 
             error: None,
         }
@@ -194,6 +213,7 @@ impl RustSdrApp {
 
         // A bounded channel prevents an unlimited backlog of old spectrum frames.
         let (tx, rx) = mpsc::sync_channel::<StreamMessage>(2);
+        let (command_tx, command_rx) = mpsc::channel::<ReceiverCommand>();
 
         self.error = None;
         self.spectrum = None;
@@ -201,9 +221,17 @@ impl RustSdrApp {
         self.state = ReceiverState::Running;
         self.stop_flag = Some(stop_flag);
         self.stream_receiver = Some(rx);
+        self.tune_sender = Some(command_tx);
 
         std::thread::spawn(move || {
-            let result = run_receiver(backend.as_ref(), device_index, config, worker_stop, &tx);
+            let result = run_receiver(
+                backend.as_ref(),
+                device_index,
+                config,
+                worker_stop,
+                command_rx,
+                &tx,
+            );
 
             if let Err(error) = result {
                 let _ = tx.send(StreamMessage::Error(error));
@@ -211,6 +239,35 @@ impl RustSdrApp {
 
             let _ = tx.send(StreamMessage::Stopped);
             ctx.request_repaint();
+        });
+    }
+
+    fn request_tune(&mut self, frequency_hz: u64) {
+        if self.state != ReceiverState::Running {
+            self.error = Some("Start the receiver before tuning.".to_string());
+            return;
+        }
+
+        let Some(sender) = &self.tune_sender else {
+            self.error = Some("Receiver tuning channel is unavailable.".to_string());
+            return;
+        };
+
+        if let Err(error) = sender.send(ReceiverCommand::Tune(frequency_hz)) {
+            self.error = Some(format!("Could not send tuning request: {error}"));
+        }
+    }
+
+    fn add_marker_at_cursor(&mut self) {
+        let Some(frequency_hz) = self.cursor_frequency_hz else {
+            self.error = Some("Move the pointer over the spectrum first.".to_string());
+            return;
+        };
+
+        self.marker_counter += 1;
+        self.frequency_markers.push(FrequencyMarker {
+            frequency_hz,
+            label: format!("M{}", self.marker_counter),
         });
     }
 
@@ -350,6 +407,17 @@ impl RustSdrApp {
 
                     self.spectrum = Some(spectrum);
                 }
+                StreamMessage::Tuned(frequency_hz) => {
+                    self.config.center_frequency.0 = frequency_hz;
+                    self.spectrum = None;
+                    self.peak_hold.clear();
+                    self.clear_waterfall(ctx);
+                    self.error = None;
+                    println!(
+                        "[TUNER] Center frequency: {:.6} MHz",
+                        frequency_hz as f64 / 1_000_000.0
+                    );
+                }
                 StreamMessage::Error(error) => {
                     self.error = Some(error);
                 }
@@ -362,6 +430,7 @@ impl RustSdrApp {
 
                     self.stop_flag = None;
                     self.stream_receiver = None;
+                    self.tune_sender = None;
                 }
             }
         }
@@ -592,6 +661,26 @@ impl RustSdrApp {
             }
         });
 
+        ui.horizontal_wrapped(|ui| {
+            let cursor_text = self
+                .cursor_frequency_hz
+                .map(|frequency| format!("Cursor: {:.6} MHz", frequency as f64 / 1_000_000.0))
+                .unwrap_or_else(|| "Cursor: —".to_string());
+            ui.label(cursor_text);
+
+            if ui.button("Add Marker at Cursor").clicked() {
+                self.add_marker_at_cursor();
+            }
+
+            if ui.button("Remove Last Marker").clicked() {
+                self.frequency_markers.pop();
+            }
+
+            if ui.button("Clear Markers").clicked() {
+                self.frequency_markers.clear();
+            }
+        });
+
         ui.horizontal(|ui| {
             ui.heading("Spectrum Analyzer");
 
@@ -610,7 +699,7 @@ impl RustSdrApp {
 
         let (response, painter) = ui.allocate_painter(
             egui::vec2(ui.available_width(), 320.0),
-            egui::Sense::hover(),
+            egui::Sense::click(),
         );
 
         let rect = response.rect;
@@ -620,6 +709,9 @@ impl RustSdrApp {
             rect.min + egui::vec2(48.0, 12.0),
             rect.max - egui::vec2(12.0, 28.0),
         );
+
+        let mut hovered_frequency_hz = None;
+        let mut clicked_frequency_hz = None;
 
         let grid = egui::Color32::from_rgb(43, 57, 72);
         let text_color = egui::Color32::LIGHT_GRAY;
@@ -675,6 +767,28 @@ impl RustSdrApp {
                 let end_index = start_index + visible_bins;
                 let visible_count = visible_bins;
 
+                let frequency_at_x = |position: egui::Pos2| -> Option<u64> {
+                    if !plot.contains(position) {
+                        return None;
+                    }
+                    let fraction = ((position.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+                    let index = (start_index as f32 + fraction * (visible_count - 1) as f32).round()
+                        as usize;
+                    spectrum
+                        .frequency_at(index)
+                        .filter(|frequency| frequency.is_finite() && *frequency >= 0.0)
+                        .map(|frequency| frequency.round() as u64)
+                };
+
+                if let Some(pointer) = response.hover_pos() {
+                    hovered_frequency_hz = frequency_at_x(pointer);
+                }
+                if response.clicked() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        clicked_frequency_hz = frequency_at_x(pointer);
+                    }
+                }
+
                 let x_for_index = |index: usize| {
                     let relative =
                         index.saturating_sub(start_index) as f32 / (visible_count - 1) as f32;
@@ -687,6 +801,33 @@ impl RustSdrApp {
 
                     plot.bottom() - normalized * plot.height()
                 };
+
+                // User-defined absolute-frequency markers.
+                let first_frequency = spectrum.frequency_at(start_index).unwrap_or(0.0);
+                for marker in &self.frequency_markers {
+                    let marker_bin = ((marker.frequency_hz as f64 - first_frequency)
+                        / spectrum.bin_width_hz)
+                        .round() as isize
+                        + start_index as isize;
+                    if marker_bin >= start_index as isize && marker_bin < end_index as isize {
+                        let x = x_for_index(marker_bin as usize);
+                        painter.line_segment(
+                            [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                            egui::Stroke::new(1.2, egui::Color32::from_rgb(230, 90, 220)),
+                        );
+                        painter.text(
+                            egui::pos2(x + 3.0, plot.top() + 22.0),
+                            egui::Align2::LEFT_TOP,
+                            format!(
+                                "{} {:.4} MHz",
+                                marker.label,
+                                marker.frequency_hz as f64 / 1_000_000.0
+                            ),
+                            egui::FontId::monospace(10.0),
+                            egui::Color32::from_rgb(255, 150, 240),
+                        );
+                    }
+                }
 
                 // Current spectrum trace, restricted to the visible range.
                 let points: Vec<egui::Pos2> = spectrum.magnitudes_dbfs[start_index..end_index]
@@ -772,6 +913,27 @@ impl RustSdrApp {
                     );
                 }
 
+                if let Some(frequency_hz) = hovered_frequency_hz {
+                    let frequency = frequency_hz as f64;
+                    let first = spectrum.frequency_at(start_index).unwrap_or(0.0);
+                    let last = spectrum.frequency_at(end_index - 1).unwrap_or(0.0);
+                    if frequency >= first && frequency <= last {
+                        let fraction = ((frequency - first) / (last - first).max(1.0)) as f32;
+                        let x = plot.left() + fraction * plot.width();
+                        painter.line_segment(
+                            [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
+                            egui::Stroke::new(1.0, egui::Color32::WHITE),
+                        );
+                        painter.text(
+                            egui::pos2(x, plot.bottom() - 4.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            format!("{:.6} MHz", frequency / 1_000_000.0),
+                            egui::FontId::monospace(10.0),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                }
+
                 let visible_span_hz = (visible_count - 1) as f64 * spectrum.bin_width_hz;
 
                 ui.label(format!(
@@ -789,8 +951,13 @@ impl RustSdrApp {
             );
         }
 
+        self.cursor_frequency_hz = hovered_frequency_hz;
+        if let Some(frequency_hz) = clicked_frequency_hz {
+            self.request_tune(frequency_hz);
+        }
+
         ui.horizontal(|ui| {
-            ui.label("Y axis: dBFS | X axis: Frequency");
+            ui.label("Click spectrum to tune | Y axis: dBFS | X axis: Frequency");
             ui.separator();
 
             ui.colored_label(egui::Color32::from_rgb(50, 220, 150), "● Live");
@@ -924,6 +1091,23 @@ impl RustSdrApp {
             );
 
             painter.image(texture.id(), rect, uv, egui::Color32::WHITE);
+
+            if let Some(spectrum) = &self.spectrum {
+                let first_frequency = spectrum.frequency_at(start_index).unwrap_or(0.0);
+                let last_frequency = spectrum.frequency_at(end_index - 1).unwrap_or(0.0);
+                let frequency_span = (last_frequency - first_frequency).max(1.0);
+                for marker in &self.frequency_markers {
+                    let frequency = marker.frequency_hz as f64;
+                    if frequency >= first_frequency && frequency <= last_frequency {
+                        let fraction = ((frequency - first_frequency) / frequency_span) as f32;
+                        let x = rect.left() + fraction * rect.width();
+                        painter.line_segment(
+                            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                            egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 100, 230)),
+                        );
+                    }
+                }
+            }
 
             // Time-axis guide lines.
             let guide_color = egui::Color32::from_rgba_unmultiplied(230, 230, 230, 90);
@@ -1154,6 +1338,7 @@ fn run_receiver(
     device_index: usize,
     config: ReceiverConfig,
     stop: Arc<AtomicBool>,
+    command_rx: Receiver<ReceiverCommand>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     println!(
@@ -1167,14 +1352,28 @@ fn run_receiver(
 
     let mut processor = SpectrumProcessor::new(FFT_SIZE)?;
     let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
+    let mut current_center_frequency_hz = config.center_frequency.0;
 
     let mut processed_frames = 0_u64;
     let mut total_processing_time = Duration::ZERO;
     let mut measurement_start = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        // This is the missing read operation: fetch the next chunk from
-        // the active hardware stream.
+        // Apply queued tuning commands between IQ reads. The rs-rtl control
+        // handle performs the frequency change while streaming remains active.
+        loop {
+            match command_rx.try_recv() {
+                Ok(ReceiverCommand::Tune(frequency_hz)) => {
+                    stream.tune(frequency_hz)?;
+                    current_center_frequency_hz = frequency_hz;
+                    let _ = tx.send(StreamMessage::Tuned(frequency_hz));
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
+        // Fetch the next chunk from the active hardware stream.
         let chunk = match stream.read_chunk()? {
             Some(chunk) => chunk,
             None => break,
@@ -1197,7 +1396,7 @@ fn run_receiver(
 
                 processor.process_iq_u8(
                     iq_frame,
-                    config.center_frequency.0 as f64,
+                    current_center_frequency_hz as f64,
                     config.sample_rate.0 as f64,
                 )?
             };
