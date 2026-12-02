@@ -11,8 +11,8 @@ use eframe::egui;
 
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
 use rustsdr_dsp::{
-    AmDemodulator, NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, SsbDemodulator,
-    SsbSideband, WfmDemodulator,
+    AmDemodulator, NfmBandwidth, NfmDemodulator, Spectrum, SpectrumProcessor, SsbBandwidth,
+    SsbDemodulator, SsbSideband, WfmDemodulator,
 };
 use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
@@ -87,6 +87,7 @@ struct RustSdrApp {
     state: ReceiverState,
     demodulation_mode: DemodulationMode,
     nfm_bandwidth: NfmBandwidth,
+    ssb_bandwidth: SsbBandwidth,
 
     devices: Vec<SdrDeviceInfo>,
     selected_device: Option<String>,
@@ -135,6 +136,7 @@ impl RustSdrApp {
             state: ReceiverState::Disconnected,
             demodulation_mode: DemodulationMode::Wfm,
             nfm_bandwidth: NfmBandwidth::Khz12_5,
+            ssb_bandwidth: SsbBandwidth::Khz3_0,
 
             devices: Vec::new(),
             selected_device: None,
@@ -255,6 +257,7 @@ impl RustSdrApp {
         let config = self.config;
         let demodulation_mode = self.demodulation_mode;
         let nfm_bandwidth = self.nfm_bandwidth;
+        let ssb_bandwidth = self.ssb_bandwidth;
         let backend = Arc::clone(&self.backend);
         let audio_enabled = Arc::clone(&self.audio_enabled);
         let audio_queue = Arc::clone(&self.audio_queue);
@@ -283,6 +286,7 @@ impl RustSdrApp {
                 config,
                 demodulation_mode,
                 nfm_bandwidth,
+                ssb_bandwidth,
                 worker_stop,
                 command_rx,
                 audio_enabled,
@@ -856,6 +860,40 @@ impl RustSdrApp {
                 }
             });
         });
+
+        // SSB filter bandwidth is configured before starting the receiver.
+        if matches!(
+            self.demodulation_mode,
+            DemodulationMode::SsbUsb | DemodulationMode::SsbLsb
+        ) {
+            ui.horizontal(|ui| {
+                ui.label("SSB bandwidth:");
+                ui.add_enabled_ui(self.state != ReceiverState::Running, |ui| {
+                    egui::ComboBox::from_id_salt("ssb_bandwidth")
+                        .selected_text(self.ssb_bandwidth.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.ssb_bandwidth,
+                                SsbBandwidth::Khz1_8,
+                                "1.8 kHz — narrow",
+                            );
+                            ui.selectable_value(
+                                &mut self.ssb_bandwidth,
+                                SsbBandwidth::Khz2_4,
+                                "2.4 kHz — balanced",
+                            );
+                            ui.selectable_value(
+                                &mut self.ssb_bandwidth,
+                                SsbBandwidth::Khz3_0,
+                                "3.0 kHz — wide",
+                            );
+                        });
+                });
+            });
+            if self.state == ReceiverState::Running {
+                ui.small("Stop the receiver to change the SSB filter bandwidth.");
+            }
+        }
 
         // BFO remains adjustable while the receiver is running.
         if matches!(
@@ -1729,6 +1767,7 @@ fn run_receiver(
     config: ReceiverConfig,
     demodulation_mode: DemodulationMode,
     nfm_bandwidth: NfmBandwidth,
+    ssb_bandwidth: SsbBandwidth,
     stop: Arc<AtomicBool>,
     command_rx: Receiver<ReceiverCommand>,
     audio_enabled: Arc<AtomicBool>,
@@ -1774,7 +1813,9 @@ fn run_receiver(
     };
     let mut ssb_demodulator = if config.sample_rate.0 == 2_400_000 {
         ssb_sideband
-            .map(|sideband| SsbDemodulator::new(config.sample_rate.0 as f32, sideband))
+            .map(|sideband| {
+                SsbDemodulator::with_bandwidth(config.sample_rate.0 as f32, sideband, ssb_bandwidth)
+            })
             .transpose()?
     } else {
         None

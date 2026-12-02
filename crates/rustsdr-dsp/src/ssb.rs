@@ -8,6 +8,32 @@ pub enum SsbSideband {
     Lsb,
 }
 
+/// Selectable SSB voice passband width. The lower edge remains fixed at 250 Hz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsbBandwidth {
+    Khz1_8,
+    Khz2_4,
+    Khz3_0,
+}
+
+impl SsbBandwidth {
+    pub fn high_cut_hz(self) -> f32 {
+        match self {
+            Self::Khz1_8 => 1_800.0,
+            Self::Khz2_4 => 2_400.0,
+            Self::Khz3_0 => 3_000.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Khz1_8 => "1.8 kHz",
+            Self::Khz2_4 => "2.4 kHz",
+            Self::Khz3_0 => "3.0 kHz",
+        }
+    }
+}
+
 /// Mono single-sideband demodulator for RTL-SDR IQ.
 ///
 /// Input: interleaved unsigned 8-bit IQ at 2.4 MS/s.
@@ -18,6 +44,7 @@ pub enum SsbSideband {
 /// oscillator then applies the BFO offset before conversion to real audio.
 pub struct SsbDemodulator {
     sideband: SsbSideband,
+    bandwidth: SsbBandwidth,
     bfo_frequency_hz: f32,
     bfo_phase: f32,
 
@@ -38,6 +65,14 @@ pub struct SsbDemodulator {
 
 impl SsbDemodulator {
     pub fn new(input_sample_rate_hz: f32, sideband: SsbSideband) -> Result<Self, String> {
+        Self::with_bandwidth(input_sample_rate_hz, sideband, SsbBandwidth::Khz3_0)
+    }
+
+    pub fn with_bandwidth(
+        input_sample_rate_hz: f32,
+        sideband: SsbSideband,
+        bandwidth: SsbBandwidth,
+    ) -> Result<Self, String> {
         if !input_sample_rate_hz.is_finite() || (input_sample_rate_hz - 2_400_000.0).abs() > 1.0 {
             return Err(format!(
                 "SSB currently expects a 2.4 MS/s receiver rate; received {:.0} samples/s",
@@ -48,14 +83,16 @@ impl SsbDemodulator {
         // 2.4 MS/s / 25 = 96 kS/s.
         let input_taps = lowpass_taps(201, 38_000.0, input_sample_rate_hz);
 
-        // Select a 250-3000 Hz voice band on the requested side of zero IF.
-        let sideband_taps = sideband_bandpass_taps(401, 250.0, 3_000.0, 96_000.0, sideband);
+        // Select the configured voice band on the requested side of zero IF.
+        let sideband_taps =
+            sideband_bandpass_taps(401, 250.0, bandwidth.high_cut_hz(), 96_000.0, sideband);
 
         // Allow for the selected audio band shifted by the full +/-3 kHz BFO.
         let audio_taps = lowpass_taps(101, 7_000.0, 96_000.0);
 
         Ok(Self {
             sideband,
+            bandwidth,
             bfo_frequency_hz: 0.0,
             bfo_phase: 0.0,
             input_delay: vec![Complex32::new(0.0, 0.0); input_taps.len()],
@@ -74,6 +111,10 @@ impl SsbDemodulator {
 
     pub fn sideband(&self) -> SsbSideband {
         self.sideband
+    }
+
+    pub fn bandwidth(&self) -> SsbBandwidth {
+        self.bandwidth
     }
 
     /// Set the audio-frequency offset applied by the product detector.
@@ -285,6 +326,22 @@ mod tests {
     fn constructs_usb_and_lsb_demodulators() {
         assert!(SsbDemodulator::new(2_400_000.0, SsbSideband::Usb).is_ok());
         assert!(SsbDemodulator::new(2_400_000.0, SsbSideband::Lsb).is_ok());
+    }
+
+    #[test]
+    fn supports_each_bandwidth() {
+        for bandwidth in [
+            SsbBandwidth::Khz1_8,
+            SsbBandwidth::Khz2_4,
+            SsbBandwidth::Khz3_0,
+        ] {
+            let demod =
+                SsbDemodulator::with_bandwidth(2_400_000.0, SsbSideband::Usb, bandwidth).unwrap();
+            assert_eq!(demod.bandwidth(), bandwidth);
+        }
+        assert_eq!(SsbBandwidth::Khz1_8.high_cut_hz(), 1_800.0);
+        assert_eq!(SsbBandwidth::Khz2_4.high_cut_hz(), 2_400.0);
+        assert_eq!(SsbBandwidth::Khz3_0.high_cut_hz(), 3_000.0);
     }
 
     #[test]
