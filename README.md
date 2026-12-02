@@ -1,49 +1,54 @@
-# rustsdr-recording
+# RustSDR
 
-Stage 2, Part 1 for RustSDR: a native Rust raw-IQ recording format and reader.
+A native Rust desktop SDR receiver built with `egui/eframe`, designed around a hardware-independent IQ/DSP pipeline. The current hardware backend supports RTL-SDR devices through the Rust `rs-rtl` crate. The application does not use an external SDR command-line process or an SDR-specific C/C++ library.
 
-## Format v1
+## Current capabilities
 
-A `.rsdr` file is:
+- RTL-SDR device discovery and live unsigned 8-bit interleaved IQ capture.
+- 25–1760 MHz frequency navigator, click-to-tune spectrum, frequency step controls, bookmarks and band presets.
+- WFM, NFM, AM, SSB-USB, SSB-LSB and CW demodulation with audio output.
+- Spectrum analyzer, peak hold, zoom/pan, frequency markers and waterfall history/palettes.
+- Raw IQ `.rsdr` recording and real-time playback through the same spectrum/DSP pipeline.
+- Frequency range scanner with dwell, step and dBFS threshold controls.
+- Runtime FFT sizes from 1024 to 65536 and exponential FFT averaging in the linear-power domain.
+- Spectrum peak detection, peak/noise estimate, approximate contiguous −20 dB bandwidth, IQ constellation and IQ summary metrics.
 
-1. 8-byte signature: `RUSTSDR\\0`
-2. 2-byte little-endian format version (`1`)
-3. 4-byte little-endian JSON metadata length
-4. UTF-8 JSON metadata
-5. Raw unsigned 8-bit interleaved IQ bytes (`I0,Q0,I1,Q1,...`)
+## Workspace layout
 
-The IQ payload is copied byte-for-byte. It is not demodulated or resampled.
-Metadata stores center frequency, sample rate, optional gain, device name,
-recording start time and IQ format. Version 1 uses a bounded 64 KiB metadata
-header and rejects incomplete IQ pairs.
-
-## API
-
-- `IqRecordingMetadata::new(center_frequency_hz, sample_rate_hz)`
-- `IqRecordingWriter::create(path, &metadata)`
-- `IqRecordingWriter::write_iq(&[u8])`
-- `IqRecordingWriter::finish()`
-- `IqRecordingReader::open(path)`
-- `IqRecordingReader::read_chunk(max_bytes)`
-- `RealtimeIqPlayback::open(path)` and `read_chunk()`
-- `RealtimeIqPlayback::set_speed(1.0)` for real-time playback
-
-The generic reader/writer APIs also accept any `Read`/`Write`, making the format
-easy to unit-test and integrate with other backends.
-
-## Add to the workspace
-
-Add `"crates/rustsdr-recording"` to the root workspace `members`, then run:
-
-```bash
-cargo test -p rustsdr-recording
+```text
+crates/
+  rustsdr-core/       Shared receiver and device types
+  rustsdr-hardware/   RTL-SDR hardware abstraction
+  rustsdr-dsp/        FFT and analogue demodulators
+  rustsdr-recording/  .rsdr IQ recording and playback format
+  rustsdr-analysis/   Bookmarks, band presets, scanner and signal analysis
+  rustsdr-app/        egui desktop application
 ```
 
-No SDR FFI, native SDR library, external process or C/C++ code is used.
+## Build and test
 
-## Integration status
+From the workspace root:
 
-This is the recording-format and playback-engine foundation. The next integration
-change will connect the writer to the live IQ stream and adapt `RealtimeIqPlayback`
-to the application's existing IQ stream interface. The GUI controls are not
-included in this first package.
+```bash
+cargo fmt --all
+cargo check --workspace
+cargo test --workspace
+cargo run --release -p rustsdr-app
+```
+
+To run the new feature tests alone:
+
+```bash
+cargo test -p rustsdr-analysis
+```
+
+The analysis crate tests cover bookmark validation/persistence, band preset ranges, supported FFT sizes, peak detection thresholds and spacing, linear-power spectrum averaging, IQ constellation sampling/metrics, scanner configuration/dwell/termination/deduplication, and spectrum metrics.
+
+## Notes
+
+- The scanner is sequential: one RTL-SDR tuner is retuned between centre frequencies. Its step is a centre-frequency hop; keep it at or below the configured sample rate to avoid gaps between inspected spans.
+- Scan threshold and displayed levels are relative dBFS, not calibrated dBm/RSSI.
+- Occupied bandwidth is an approximate contiguous width around the strongest bin at a −20 dB relative threshold; it is not a standards-certified OBW measurement.
+- Band presets are convenience ranges only. Frequency allocations and permitted use vary by country; check local regulations before transmitting or using a preset operationally. RustSDR is receive-only.
+- The `.rsdr` v1 format stores one centre frequency and sample rate for the recording. Tuning is disabled while recording or playing a file.
+- The receiver's nominal tuning range is hardware-dependent; reception quality also depends on antenna, RF environment and tuner performance.

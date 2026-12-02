@@ -1,0 +1,10 @@
+[package]
+name = "rustsdr-analysis"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustsdr-dsp = { path = "../rustsdr-dsp" }
+serde.workspace = true
+serde_json.workspace = true

@@ -5,6 +5,7 @@ members = [
     "crates/rustsdr-dsp",
     "crates/rustsdr-hardware",
     "crates/rustsdr-recording",
+    "crates/rustsdr-analysis",
     "crates/rustsdr-app",
 ]
 

@@ -2980,12 +2980,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustsdr-analysis"
+version = "0.1.0"
+dependencies = [
+ "rustsdr-dsp",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rustsdr-app"
 version = "0.1.0"
 dependencies = [
  "cpal",
  "eframe",
  "num-complex",
+ "rustsdr-analysis",
  "rustsdr-core",
  "rustsdr-dsp",
  "rustsdr-hardware",

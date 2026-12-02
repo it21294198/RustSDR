@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicI32, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
 };
 use std::time::{Duration, Instant};
@@ -11,6 +12,11 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 
+use rustsdr_analysis::{
+    BAND_PRESETS, FrequencyBookmark, FrequencyScanner, IqAnalysis, PeakDetectionConfig,
+    SUPPORTED_FFT_SIZES, ScanConfig, SignalPeak, SpectrumAverager, analyze_iq_u8, detect_peaks,
+    is_supported_fft_size, load_bookmarks, save_bookmarks, spectrum_metrics,
+};
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
 use rustsdr_dsp::{
     AmBandwidth, AmDemodulator, AmDetectionMode, NfmBandwidth, NfmDemodulator, Spectrum,
@@ -22,7 +28,6 @@ use rustsdr_recording::{
 };
 
 const FFT_SIZE: usize = 65_536;
-const IQ_FRAME_BYTES: usize = FFT_SIZE * 2;
 
 const WATERFALL_WIDTH: usize = 512;
 const DEFAULT_WATERFALL_SECONDS: f32 = 5.0;
@@ -74,7 +79,9 @@ impl DemodulationMode {
 }
 
 enum StreamMessage {
-    Spectrum(Spectrum),
+    Spectrum(Spectrum, IqAnalysis),
+    ScanSignal(SignalPeak),
+    ScanStopped,
     Tuned(u64),
     Error(String),
     Recording(bool),
@@ -83,6 +90,8 @@ enum StreamMessage {
 
 enum ReceiverCommand {
     Tune(u64),
+    StartScan(ScanConfig),
+    StopScan,
     StartRecording(String),
     StopRecording,
     SetPlaybackSpeed(f64),
@@ -166,7 +175,24 @@ struct RustSdrApp {
     scan_receiver: Option<Receiver<Result<Vec<SdrDeviceInfo>, String>>>,
 
     spectrum: Option<Spectrum>,
+    iq_analysis: Option<IqAnalysis>,
     peak_hold: Vec<f32>,
+    fft_size: usize,
+    fft_size_shared: Arc<AtomicUsize>,
+    fft_averages: usize,
+    fft_averages_shared: Arc<AtomicUsize>,
+    peak_threshold_dbfs: f32,
+    detected_peaks: Vec<SignalPeak>,
+    bookmarks: Vec<FrequencyBookmark>,
+    bookmark_name: String,
+    scanner_active: bool,
+    scan_start_hz: u64,
+    scan_end_hz: u64,
+    scan_step_hz: u64,
+    scan_dwell_ms: u32,
+    scan_threshold_dbfs: f32,
+    scan_results: Vec<SignalPeak>,
+    selected_band_preset: usize,
     min_dbfs: f32,
     max_dbfs: f32,
     zoom_factor: f32,
@@ -240,7 +266,24 @@ impl RustSdrApp {
             scan_receiver: None,
 
             spectrum: None,
+            iq_analysis: None,
             peak_hold: Vec::new(),
+            fft_size: FFT_SIZE,
+            fft_size_shared: Arc::new(AtomicUsize::new(FFT_SIZE)),
+            fft_averages: 1,
+            fft_averages_shared: Arc::new(AtomicUsize::new(1)),
+            peak_threshold_dbfs: -70.0,
+            detected_peaks: Vec::new(),
+            bookmarks: load_bookmarks(&bookmark_file_path()).unwrap_or_default(),
+            bookmark_name: "My station".to_string(),
+            scanner_active: false,
+            scan_start_hz: 88_000_000,
+            scan_end_hz: 108_000_000,
+            scan_step_hz: 100_000,
+            scan_dwell_ms: 500,
+            scan_threshold_dbfs: -60.0,
+            scan_results: Vec::new(),
+            selected_band_preset: usize::MAX,
             min_dbfs: -100.0,
             max_dbfs: 0.0,
             zoom_factor: 1.0,
@@ -418,6 +461,8 @@ impl RustSdrApp {
         let channel_filter_enabled = Arc::clone(&self.channel_filter_enabled);
         let channel_filter_low_hz = Arc::clone(&self.channel_filter_low_hz);
         let channel_filter_high_hz = Arc::clone(&self.channel_filter_high_hz);
+        let fft_size_shared = Arc::clone(&self.fft_size_shared);
+        let fft_averages_shared = Arc::clone(&self.fft_averages_shared);
         self.bfo_frequency_hz.store(0, Ordering::Relaxed);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -429,6 +474,10 @@ impl RustSdrApp {
 
         self.error = None;
         self.spectrum = None;
+        self.iq_analysis = None;
+        self.detected_peaks.clear();
+        self.scan_results.clear();
+        self.scanner_active = false;
         self.peak_hold.clear();
         self.channel_level_dbfs_x10.store(-1200, Ordering::Relaxed);
         self.afc_offset_hz.store(0, Ordering::Relaxed);
@@ -468,6 +517,8 @@ impl RustSdrApp {
                 channel_filter_enabled,
                 channel_filter_low_hz,
                 channel_filter_high_hz,
+                fft_size_shared,
+                fft_averages_shared,
                 &tx,
             );
 
@@ -478,6 +529,74 @@ impl RustSdrApp {
             let _ = tx.send(StreamMessage::Stopped);
             ctx.request_repaint();
         });
+    }
+
+    fn add_current_bookmark(&mut self) {
+        match FrequencyBookmark::new(self.bookmark_name.clone(), self.config.center_frequency.0) {
+            Ok(mut bookmark) => {
+                bookmark.mode = self.demodulation_mode.label().to_string();
+                if let Some(existing) = self
+                    .bookmarks
+                    .iter_mut()
+                    .find(|b| b.frequency_hz == bookmark.frequency_hz)
+                {
+                    *existing = bookmark;
+                } else {
+                    self.bookmarks.push(bookmark);
+                }
+                if let Err(error) = save_bookmarks(&bookmark_file_path(), &self.bookmarks) {
+                    self.error = Some(error);
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+    fn remove_bookmark(&mut self, index: usize) {
+        if index < self.bookmarks.len() {
+            self.bookmarks.remove(index);
+            if let Err(error) = save_bookmarks(&bookmark_file_path(), &self.bookmarks) {
+                self.error = Some(error);
+            }
+        }
+    }
+    fn start_frequency_scan(&mut self) {
+        if self.state != ReceiverState::Running {
+            self.error = Some("Start the hardware receiver before scanning.".into());
+            return;
+        }
+        if self.source_mode != ReceiverSourceMode::Hardware || self.recording_active {
+            self.error = Some(
+                "Frequency scanning is available only on live hardware when not recording.".into(),
+            );
+            return;
+        }
+        let config = ScanConfig {
+            start_hz: self.scan_start_hz,
+            end_hz: self.scan_end_hz,
+            step_hz: self.scan_step_hz,
+            dwell_ms: self.scan_dwell_ms,
+            threshold_dbfs: self.scan_threshold_dbfs,
+        };
+        if let Err(error) = config.validate() {
+            self.error = Some(error);
+            return;
+        }
+        self.stop_audio();
+        self.afc_enabled.store(false, Ordering::Relaxed);
+        if let Some(sender) = &self.tune_sender {
+            if let Err(error) = sender.send(ReceiverCommand::StartScan(config)) {
+                self.error = Some(format!("Could not start scanner: {error}"));
+            } else {
+                self.scanner_active = true;
+                self.scan_results.clear();
+            }
+        }
+    }
+    fn stop_frequency_scan(&mut self) {
+        if let Some(sender) = &self.tune_sender {
+            let _ = sender.send(ReceiverCommand::StopScan);
+        }
+        self.scanner_active = false;
     }
 
     fn load_recording(&mut self) {
@@ -527,6 +646,8 @@ impl RustSdrApp {
 
         if let Err(error) = sender.send(ReceiverCommand::Tune(frequency_hz)) {
             self.error = Some(format!("Could not send tuning request: {error}"));
+        } else {
+            self.scanner_active = false;
         }
     }
 
@@ -806,7 +927,17 @@ impl RustSdrApp {
 
         for message in messages {
             match message {
-                StreamMessage::Spectrum(spectrum) => {
+                StreamMessage::Spectrum(spectrum, iq_analysis) => {
+                    self.iq_analysis = Some(iq_analysis);
+                    self.detected_peaks = detect_peaks(
+                        &spectrum,
+                        PeakDetectionConfig {
+                            threshold_dbfs: self.peak_threshold_dbfs,
+                            min_prominence_db: 6.0,
+                            min_spacing_hz: 12_500.0,
+                            max_peaks: 24,
+                        },
+                    );
                     self.update_waterfall(&spectrum, ctx);
 
                     if self.peak_hold.len() != spectrum.len() {
@@ -823,9 +954,30 @@ impl RustSdrApp {
 
                     self.spectrum = Some(spectrum);
                 }
+                StreamMessage::ScanSignal(peak) => {
+                    if let Some(existing) = self
+                        .scan_results
+                        .iter_mut()
+                        .find(|p| (p.frequency_hz - peak.frequency_hz).abs() < 12_500.0)
+                    {
+                        if peak.level_dbfs > existing.level_dbfs {
+                            *existing = peak;
+                        }
+                    } else {
+                        self.scan_results.push(peak);
+                        self.scan_results
+                            .sort_by(|a, b| b.level_dbfs.total_cmp(&a.level_dbfs));
+                        self.scan_results.truncate(200);
+                    }
+                }
+                StreamMessage::ScanStopped => {
+                    self.scanner_active = false;
+                }
                 StreamMessage::Tuned(frequency_hz) => {
                     self.config.center_frequency.0 = frequency_hz;
                     self.spectrum = None;
+                    self.iq_analysis = None;
+                    self.detected_peaks.clear();
                     self.peak_hold.clear();
                     self.clear_waterfall(ctx);
                     self.error = None;
@@ -839,8 +991,12 @@ impl RustSdrApp {
                 }
                 StreamMessage::Recording(active) => {
                     self.recording_active = active;
+                    if active {
+                        self.scanner_active = false;
+                    }
                 }
                 StreamMessage::Stopped => {
+                    self.scanner_active = false;
                     self.stop_audio();
                     self.state = if self.error.is_some() {
                         ReceiverState::Error
@@ -1527,6 +1683,33 @@ impl RustSdrApp {
     // ---------------------------------------------------------
 
     fn spectrum_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("FFT size:");
+            egui::ComboBox::from_id_salt("runtime_fft_size")
+                .selected_text(format!("{}", self.fft_size))
+                .show_ui(ui, |ui| {
+                    for size in SUPPORTED_FFT_SIZES {
+                        if ui
+                            .selectable_value(&mut self.fft_size, size, format!("{}", size))
+                            .changed()
+                        {
+                            self.fft_size_shared.store(size, Ordering::Relaxed);
+                            self.peak_hold.clear();
+                            self.iq_analysis = None;
+                        }
+                    }
+                });
+            ui.label("FFT averaging:");
+            if ui
+                .add(egui::Slider::new(&mut self.fft_averages, 1..=32).text("frames"))
+                .changed()
+            {
+                self.fft_averages_shared
+                    .store(self.fft_averages, Ordering::Relaxed);
+            }
+            ui.label("Peak threshold:");
+            ui.add(egui::Slider::new(&mut self.peak_threshold_dbfs, -120.0..=0.0).suffix(" dBFS"));
+        });
         // Amplitude display controls.
         ui.horizontal_wrapped(|ui| {
             ui.label("dBFS range:");
@@ -1989,6 +2172,38 @@ impl RustSdrApp {
         }
 
         ui.horizontal_wrapped(|ui| {
+            ui.label("Band preset:");
+            let preset_label=if self.selected_band_preset<BAND_PRESETS.len(){BAND_PRESETS[self.selected_band_preset].name}else{"Select band…"};
+            egui::ComboBox::from_id_salt("rustsdr_band_preset").selected_text(preset_label).show_ui(ui,|ui|{
+                for (index,preset) in BAND_PRESETS.iter().enumerate(){if ui.selectable_value(&mut self.selected_band_preset,index,preset.name).clicked(){
+                    if self.source_mode==ReceiverSourceMode::Recording { self.error=Some("Band presets cannot retune a recording playback source.".into()); return; }
+                    self.config.center_frequency.0=preset.tune_hz;
+                    let preset_mode=match preset.name{"FM Broadcast"=>Some(DemodulationMode::Wfm),"Airband"=>Some(DemodulationMode::Am),"Marine VHF"=>Some(DemodulationMode::Nfm),_=>None};
+                    if self.state!=ReceiverState::Running { if let Some(mode)=preset_mode { self.demodulation_mode=mode; } }
+                    else if preset_mode.is_some_and(|mode|mode!=self.demodulation_mode) { self.error=Some("Stop and restart the receiver to apply the preset's demodulation mode.".into()); }
+                    self.scan_start_hz=preset.start_hz;self.scan_end_hz=preset.end_hz;
+                    if self.state==ReceiverState::Running&&!self.recording_active{self.request_tune(preset.tune_hz);}
+                }}
+            });
+            ui.label("Bookmark name:");ui.add(egui::TextEdit::singleline(&mut self.bookmark_name).desired_width(110.0));
+            if ui.button("★ Save current").clicked(){self.add_current_bookmark();}
+        });
+        if !self.bookmarks.is_empty() {
+            ui.horizontal_wrapped(|ui|{
+            ui.label("Bookmarks:");let mut remove_index=None;
+            let items:Vec<(usize,String,u64,String)>=self.bookmarks.iter().enumerate().map(|(i,b)|(i,b.name.clone(),b.frequency_hz,b.mode.clone())).collect();
+            for(index,name,frequency_hz,mode)in items{if ui.button(format!("{} · {:.4} MHz",name,frequency_hz as f64/1e6)).clicked(){
+                if self.source_mode==ReceiverSourceMode::Recording { self.error=Some("Bookmarks cannot retune a recording playback source.".into()); }
+                else { self.config.center_frequency.0=frequency_hz;let saved_mode=match mode.as_str(){"NFM"=>DemodulationMode::Nfm,"AM"=>DemodulationMode::Am,"SSB-USB"=>DemodulationMode::SsbUsb,"SSB-LSB"=>DemodulationMode::SsbLsb,"CW"=>DemodulationMode::Cw,_=>DemodulationMode::Wfm};
+                    if self.state!=ReceiverState::Running {self.demodulation_mode=saved_mode;} else if saved_mode!=self.demodulation_mode {self.error=Some("Bookmark frequency tuned. Stop and restart the receiver to apply its demodulation mode.".into());}
+                    if self.state==ReceiverState::Running{self.request_tune(frequency_hz);}}
+                }
+                if ui.small_button("×").clicked(){remove_index=Some(index);}}
+            if let Some(i)=remove_index{self.remove_bookmark(i);}
+        });
+        }
+
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!(
                 "Current: {:.6} MHz",
                 self.config.center_frequency.0 as f64 / 1_000_000.0
@@ -2054,7 +2269,162 @@ impl RustSdrApp {
                     }
                 });
         });
-        ui.small("Drag the bar to scan the receiver's supported range. Use the step buttons for channel-by-channel tuning.");
+        ui.small("Drag the bar to tune the receiver. Use the step buttons for channel-by-channel tuning.");
+        ui.collapsing("Frequency Scanner", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Start MHz");
+                let mut start = self.scan_start_hz as f64 / 1e6;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut start)
+                            .speed(0.1)
+                            .range(25.0..=1760.0),
+                    )
+                    .changed()
+                {
+                    self.scan_start_hz = (start * 1e6) as u64;
+                }
+                ui.label("End MHz");
+                let mut end = self.scan_end_hz as f64 / 1e6;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut end)
+                            .speed(0.1)
+                            .range(25.0..=1760.0),
+                    )
+                    .changed()
+                {
+                    self.scan_end_hz = (end * 1e6) as u64;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Step kHz");
+                let mut step = self.scan_step_hz as f64 / 1e3;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut step)
+                            .speed(1.0)
+                            .range(1.0..=2400.0),
+                    )
+                    .changed()
+                {
+                    self.scan_step_hz = (step * 1e3) as u64;
+                }
+                ui.label("Dwell ms");
+                ui.add(
+                    egui::DragValue::new(&mut self.scan_dwell_ms)
+                        .speed(25)
+                        .range(50..=60_000),
+                );
+                ui.label("Threshold");
+                ui.add(
+                    egui::Slider::new(&mut self.scan_threshold_dbfs, -120.0..=0.0).suffix(" dBFS"),
+                );
+            });
+            ui.horizontal(|ui| {
+                let enabled = self.state == ReceiverState::Running
+                    && self.source_mode == ReceiverSourceMode::Hardware
+                    && !self.recording_active;
+                if !self.scanner_active {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("▶ Start scan"))
+                        .clicked()
+                    {
+                        self.start_frequency_scan();
+                    }
+                } else if ui.button("■ Stop scan").clicked() {
+                    self.stop_frequency_scan();
+                }
+                ui.label(if self.scanner_active {
+                    "Scanning…"
+                } else {
+                    "Scanner stopped"
+                });
+                ui.label(format!("{} detections", self.scan_results.len()));
+            });
+            if !self.scan_results.is_empty() {
+                egui::ScrollArea::vertical()
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        let results = self.scan_results.clone();
+                        for peak in results {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{:.6} MHz", peak.frequency_hz / 1e6));
+                                ui.label(format!("{:.1} dBFS", peak.level_dbfs));
+                                if ui.small_button("Tune").clicked() {
+                                    self.config.center_frequency.0 =
+                                        peak.frequency_hz.round() as u64;
+                                    self.request_tune(self.config.center_frequency.0);
+                                }
+                            });
+                        }
+                    });
+            }
+        });
+    }
+
+    fn signal_analysis_panel(&mut self, ui: &mut egui::Ui) {
+        ui.collapsing("Signal Analysis & IQ Constellation", |ui| {
+            if let Some(spectrum) = &self.spectrum {
+                if let Some(m) = spectrum_metrics(spectrum) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("Peak {:.6} MHz", m.peak_frequency_hz / 1e6));
+                        ui.label(format!("{:.1} dBFS", m.peak_level_dbfs));
+                        ui.label(format!("Noise {:.1} dBFS", m.noise_floor_dbfs));
+                        ui.label(format!("Peak/noise {:.1} dB", m.peak_to_noise_db));
+                        ui.label(format!(
+                            "BW −20 dB {:.1} kHz",
+                            m.occupied_bandwidth_20db_hz / 1e3
+                        ));
+                    });
+                }
+                ui.label(format!("Detected peaks: {}", self.detected_peaks.len()));
+                egui::ScrollArea::vertical()
+                    .max_height(100.0)
+                    .show(ui, |ui| {
+                        for p in &self.detected_peaks {
+                            ui.label(format!(
+                                "{:.6} MHz  {:.1} dBFS",
+                                p.frequency_hz / 1e6,
+                                p.level_dbfs
+                            ));
+                        }
+                    });
+            } else {
+                ui.label("Start a receiver to analyze IQ and spectrum data.");
+            }
+            if let Some(iq) = &self.iq_analysis {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("IQ samples {}", iq.sample_count));
+                    ui.label(format!("DC I/Q {:.3}/{:.3}", iq.dc_i, iq.dc_q));
+                    ui.label(format!("RMS {:.3}", iq.rms_magnitude));
+                    ui.label(format!("Peak {:.3}", iq.peak_magnitude));
+                });
+                let side = ui.available_width().min(260.0).max(150.0);
+                let (response, painter) =
+                    ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
+                let rect = response.rect;
+                painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(10, 16, 25));
+                let c = rect.center();
+                let r = rect.width().min(rect.height()) * 0.43;
+                painter.circle_stroke(c, r, egui::Stroke::new(1.0, egui::Color32::DARK_GRAY));
+                painter.line_segment(
+                    [egui::pos2(c.x - r, c.y), egui::pos2(c.x + r, c.y)],
+                    egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                );
+                painter.line_segment(
+                    [egui::pos2(c.x, c.y - r), egui::pos2(c.x, c.y + r)],
+                    egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+                );
+                for p in &iq.points {
+                    painter.circle_filled(
+                        egui::pos2(c.x + p[0] * r, c.y - p[1] * r),
+                        1.5,
+                        egui::Color32::from_rgb(65, 210, 155),
+                    );
+                }
+            }
+        });
     }
 
     // ---------------------------------------------------------
@@ -2113,7 +2483,7 @@ impl RustSdrApp {
 
         // Each row represents one FFT frame. Calculate the frame rate
         // from the active sample rate and FFT size.
-        let rows_per_second = self.config.sample_rate.0 as f64 / FFT_SIZE as f64;
+        let rows_per_second = self.config.sample_rate.0 as f64 / self.fft_size as f64;
 
         let new_height = (self.waterfall_seconds as f64 * rows_per_second)
             .round()
@@ -2132,7 +2502,7 @@ impl RustSdrApp {
             self.upload_waterfall_texture(ui.ctx());
         }
 
-        let row_period_ms = FFT_SIZE as f64 * 1000.0 / self.config.sample_rate.0.max(1) as f64;
+        let row_period_ms = self.fft_size as f64 * 1000.0 / self.config.sample_rate.0.max(1) as f64;
 
         ui.horizontal(|ui| {
             ui.label(format!(
@@ -2161,7 +2531,7 @@ impl RustSdrApp {
                 .spectrum
                 .as_ref()
                 .map(Spectrum::len)
-                .unwrap_or(FFT_SIZE);
+                .unwrap_or(self.fft_size);
 
             let visible_bins = ((full_bin_count as f32 / self.zoom_factor).round() as usize)
                 .clamp(2, full_bin_count);
@@ -2771,6 +3141,8 @@ fn run_receiver(
     channel_filter_enabled: Arc<AtomicBool>,
     channel_filter_low_hz: Arc<AtomicI32>,
     channel_filter_high_hz: Arc<AtomicI32>,
+    fft_size_shared: Arc<AtomicUsize>,
+    fft_averages_shared: Arc<AtomicUsize>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     let mut input = match source_mode {
@@ -2796,7 +3168,9 @@ fn run_receiver(
     println!("[IQ] Input stream started");
     let mut recording_writer: Option<IqRecordingWriter<BufWriter<File>>> = None;
 
-    let mut processor = SpectrumProcessor::new(FFT_SIZE)?;
+    let mut active_fft_size = fft_size_shared.load(Ordering::Relaxed).clamp(1024, 65_536);
+    let mut processor = SpectrumProcessor::new(active_fft_size)?;
+    let mut spectrum_averager = SpectrumAverager::new(fft_averages_shared.load(Ordering::Relaxed));
     let mut wfm_demodulator =
         if config.sample_rate.0 == 2_400_000 && demodulation_mode == DemodulationMode::Wfm {
             Some(WfmDemodulator::new(config.sample_rate.0 as f32)?)
@@ -2841,7 +3215,8 @@ fn run_receiver(
     let mut squelch_open = false;
     let mut rf_gate_gain = 0.0_f32;
     let mut rf_gate_open = false;
-    let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
+    let mut iq_buffer = IqBuffer::new(active_fft_size * 2);
+    let mut frequency_scanner: Option<FrequencyScanner> = None;
     let mut current_center_frequency_hz = config.center_frequency.0;
     let mut afc_correction_hz = 0_i64;
     let mut afc_smoothed_offset_hz = 0.0_f32;
@@ -2853,6 +3228,15 @@ fn run_receiver(
     let mut measurement_start = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
+        let requested_fft_size = fft_size_shared.load(Ordering::Relaxed);
+        if requested_fft_size != active_fft_size && is_supported_fft_size(requested_fft_size) {
+            active_fft_size = requested_fft_size;
+            processor = SpectrumProcessor::new(active_fft_size)?;
+            iq_buffer = IqBuffer::new(active_fft_size * 2);
+            spectrum_averager.reset();
+        }
+        spectrum_averager.set_averages(fft_averages_shared.load(Ordering::Relaxed));
+        let frame_bytes = active_fft_size * 2;
         // Apply queued tuning commands between IQ reads. The rs-rtl control
         // handle performs the frequency change while streaming remains active.
         loop {
@@ -2864,7 +3248,12 @@ fn run_receiver(
                         ));
                         continue;
                     }
+                    if frequency_scanner.take().is_some() {
+                        let _ = tx.try_send(StreamMessage::ScanStopped);
+                    }
                     input.tune(frequency_hz)?;
+                    spectrum_averager.reset();
+                    iq_buffer = IqBuffer::new(frame_bytes);
                     current_center_frequency_hz = frequency_hz;
                     afc_correction_hz = 0;
                     afc_smoothed_offset_hz = 0.0;
@@ -2894,6 +3283,9 @@ fn run_receiver(
                     let _ = tx.send(StreamMessage::Tuned(frequency_hz));
                 }
                 Ok(ReceiverCommand::StartRecording(path)) => {
+                    if frequency_scanner.take().is_some() {
+                        let _ = tx.try_send(StreamMessage::ScanStopped);
+                    }
                     if input.is_recording_file() {
                         let _ = tx.send(StreamMessage::Error(
                             "Cannot record from a recording playback source.".into(),
@@ -2941,6 +3333,42 @@ fn run_receiver(
                         }
                         let _ = tx.send(StreamMessage::Recording(false));
                     }
+                }
+                Ok(ReceiverCommand::StartScan(scan_config)) => {
+                    if input.is_recording_file() || recording_writer.is_some() {
+                        let _ = tx.send(StreamMessage::Error(
+                            "Scanning is unavailable during recording playback or IQ recording."
+                                .into(),
+                        ));
+                        let _ = tx.send(StreamMessage::ScanStopped);
+                        continue;
+                    }
+                    audio_enabled.store(false, Ordering::Relaxed);
+                    afc_enabled.store(false, Ordering::Relaxed);
+                    afc_correction_hz = 0;
+                    afc_smoothed_offset_hz = 0.0;
+                    afc_offset_hz.store(0, Ordering::Relaxed);
+                    match FrequencyScanner::new(scan_config) {
+                        Ok(mut scanner) => {
+                            let start_hz = scanner.start();
+                            input.tune(start_hz)?;
+                            current_center_frequency_hz = start_hz;
+                            iq_buffer = IqBuffer::new(frame_bytes);
+                            spectrum_averager.reset();
+                            frequency_scanner = Some(scanner);
+                            let _ = tx.send(StreamMessage::Tuned(start_hz));
+                        }
+                        Err(error) => {
+                            let _ = tx.send(StreamMessage::Error(error));
+                            let _ = tx.send(StreamMessage::ScanStopped);
+                        }
+                    }
+                }
+                Ok(ReceiverCommand::StopScan) => {
+                    if let Some(mut scanner) = frequency_scanner.take() {
+                        scanner.stop();
+                    }
+                    let _ = tx.try_send(StreamMessage::ScanStopped);
                 }
                 Ok(ReceiverCommand::SetPlaybackSpeed(speed)) => {
                     if let Err(error) = input.set_playback_speed(speed) {
@@ -3109,29 +3537,32 @@ fn run_receiver(
             }
         }
 
-        iq_buffer.push(&chunk, IQ_FRAME_BYTES);
+        iq_buffer.push(&chunk, frame_bytes);
 
         while !stop.load(Ordering::Relaxed) {
             let processing_start = Instant::now();
 
             // Process the frame while it is borrowed from the accumulator.
             let spectrum = {
-                let Some(iq_frame) = iq_buffer.next_frame(IQ_FRAME_BYTES) else {
+                let Some(iq_frame) = iq_buffer.next_frame(frame_bytes) else {
                     break;
                 };
 
-                processor.process_iq_u8(
+                let raw = processor.process_iq_u8(
                     iq_frame,
                     current_center_frequency_hz as f64,
                     config.sample_rate.0 as f64,
-                )?
+                )?;
+                let iq = analyze_iq_u8(iq_frame, 512);
+                (spectrum_averager.process(&raw), iq)
             };
+            let (spectrum, iq_analysis) = spectrum;
 
             total_processing_time += processing_start.elapsed();
             processed_frames += 1;
 
             // The frame borrow has ended, so the accumulator can advance.
-            iq_buffer.consume_frame(IQ_FRAME_BYTES);
+            iq_buffer.consume_frame(frame_bytes);
 
             let channel_bandwidth_hz = match demodulation_mode {
                 DemodulationMode::Wfm => 180_000.0,
@@ -3147,7 +3578,31 @@ fn run_receiver(
             );
             channel_level_dbfs_x10.store((channel_level * 10.0).round() as i32, Ordering::Relaxed);
 
-            match tx.try_send(StreamMessage::Spectrum(spectrum)) {
+            let mut scanner_finished = false;
+            if let Some(scanner) = &mut frequency_scanner {
+                for peak in scanner.observe(&spectrum) {
+                    let _ = tx.try_send(StreamMessage::ScanSignal(peak));
+                }
+                let frame_duration = Duration::from_secs_f64(
+                    active_fft_size as f64 / config.sample_rate.0.max(1) as f64,
+                );
+                if let Some(next) = scanner.advance(frame_duration) {
+                    let _ = tx.try_send(StreamMessage::Spectrum(spectrum, iq_analysis));
+                    input.tune(next)?;
+                    current_center_frequency_hz = next;
+                    iq_buffer = IqBuffer::new(frame_bytes);
+                    spectrum_averager.reset();
+                    let _ = tx.send(StreamMessage::Tuned(next));
+                    continue;
+                } else if !scanner.is_active() {
+                    scanner_finished = true;
+                }
+            }
+            if scanner_finished {
+                frequency_scanner = None;
+                let _ = tx.send(StreamMessage::ScanStopped);
+            }
+            match tx.try_send(StreamMessage::Spectrum(spectrum, iq_analysis)) {
                 Ok(()) => {}
 
                 Err(TrySendError::Full(_)) => {
@@ -3553,6 +4008,7 @@ impl eframe::App for RustSdrApp {
 
                 ui.separator();
                 self.spectrum_panel(ui);
+                self.signal_analysis_panel(ui);
                 self.plot_height_splitter(ui, true);
                 self.waterfall_panel(ui);
                 self.plot_height_splitter(ui, false);
@@ -3570,6 +4026,25 @@ impl Drop for RustSdrApp {
             stop_flag.store(true, Ordering::Relaxed);
         }
     }
+}
+
+fn bookmark_file_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(v) = std::env::var("APPDATA") {
+            return PathBuf::from(v).join("RustSDR").join("bookmarks.json");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(v) = std::env::var("HOME") {
+            return PathBuf::from(v)
+                .join(".config")
+                .join("rustsdr")
+                .join("bookmarks.json");
+        }
+    }
+    PathBuf::from("rustsdr_bookmarks.json")
 }
 
 // -------------------------------------------------------------
