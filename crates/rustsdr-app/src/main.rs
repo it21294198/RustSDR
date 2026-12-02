@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
     mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
 };
 use std::time::{Duration, Instant};
@@ -119,6 +119,8 @@ struct RustSdrApp {
     audio_queue: Arc<Mutex<VecDeque<f32>>>,
     audio_stream: Option<cpal::Stream>,
     audio_output_sample_rate: u32,
+    // Shared with the receiver worker so BFO changes take effect live.
+    bfo_frequency_hz: Arc<AtomicI32>,
 
     error: Option<String>,
 }
@@ -164,6 +166,7 @@ impl RustSdrApp {
             audio_queue: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIO_QUEUE_SAMPLES))),
             audio_stream: None,
             audio_output_sample_rate: FM_AUDIO_SAMPLE_RATE,
+            bfo_frequency_hz: Arc::new(AtomicI32::new(0)),
 
             error: None,
         }
@@ -255,6 +258,8 @@ impl RustSdrApp {
         let backend = Arc::clone(&self.backend);
         let audio_enabled = Arc::clone(&self.audio_enabled);
         let audio_queue = Arc::clone(&self.audio_queue);
+        let bfo_frequency_hz = Arc::clone(&self.bfo_frequency_hz);
+        self.bfo_frequency_hz.store(0, Ordering::Relaxed);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
@@ -282,6 +287,7 @@ impl RustSdrApp {
                 command_rx,
                 audio_enabled,
                 audio_queue,
+                bfo_frequency_hz,
                 &tx,
             );
 
@@ -850,6 +856,53 @@ impl RustSdrApp {
                 }
             });
         });
+
+        // BFO remains adjustable while the receiver is running.
+        if matches!(
+            self.demodulation_mode,
+            DemodulationMode::SsbUsb | DemodulationMode::SsbLsb
+        ) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("SSB BFO:");
+                let mut bfo_hz = self.bfo_frequency_hz.load(Ordering::Relaxed);
+                let mut changed = ui
+                    .add(
+                        egui::Slider::new(&mut bfo_hz, -3_000..=3_000)
+                            .step_by(10.0)
+                            .suffix(" Hz"),
+                    )
+                    .changed();
+
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut bfo_hz)
+                            .speed(10)
+                            .range(-3_000..=3_000)
+                            .suffix(" Hz"),
+                    )
+                    .changed();
+
+                for (label, delta) in [("−100", -100), ("−10", -10), ("+10", 10), ("+100", 100)]
+                {
+                    if ui.small_button(label).clicked() {
+                        bfo_hz = (bfo_hz + delta).clamp(-3_000, 3_000);
+                        changed = true;
+                    }
+                }
+
+                if ui.small_button("Reset BFO").clicked() {
+                    bfo_hz = 0;
+                    changed = true;
+                }
+
+                if changed {
+                    self.bfo_frequency_hz.store(bfo_hz, Ordering::Relaxed);
+                }
+
+                ui.label(format!("Current: {bfo_hz:+} Hz"));
+            });
+            ui.label("Adjusts received audio pitch without retuning the RF centre frequency.");
+        }
 
         ui.separator();
 
@@ -1680,6 +1733,7 @@ fn run_receiver(
     command_rx: Receiver<ReceiverCommand>,
     audio_enabled: Arc<AtomicBool>,
     audio_queue: Arc<Mutex<VecDeque<f32>>>,
+    bfo_frequency_hz: Arc<AtomicI32>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     println!(
@@ -1798,6 +1852,7 @@ fn run_receiver(
             } else if let Some(demodulator) = &mut am_demodulator {
                 demodulator.process_iq_u8(&chunk)
             } else if let Some(demodulator) = &mut ssb_demodulator {
+                demodulator.set_bfo_frequency_hz(bfo_frequency_hz.load(Ordering::Relaxed) as f32);
                 demodulator.process_iq_u8(&chunk)
             } else {
                 Ok(Vec::new())

@@ -13,15 +13,13 @@ pub enum SsbSideband {
 /// Input: interleaved unsigned 8-bit IQ at 2.4 MS/s.
 /// Output: mono f32 audio at 48 kHz.
 ///
-/// The signal is first anti-alias filtered and decimated to 96 kS/s.
-/// A complex band-pass filter selects either the positive-frequency USB
-/// or negative-frequency LSB. Its real component is the recovered audio.
-/// A final audio filter and decimator produce 48 kHz output.
-///
-/// Tune the receiver close to the suppressed carrier. This first version
-/// uses a fixed 250-3000 Hz voice passband and has no fine BFO control.
+/// The signal is anti-alias filtered and decimated to 96 kS/s. A complex
+/// band-pass filter selects the requested 250-3000 Hz sideband. A complex
+/// oscillator then applies the BFO offset before conversion to real audio.
 pub struct SsbDemodulator {
     sideband: SsbSideband,
+    bfo_frequency_hz: f32,
+    bfo_phase: f32,
 
     input_taps: Vec<f32>,
     input_delay: Vec<Complex32>,
@@ -53,11 +51,13 @@ impl SsbDemodulator {
         // Select a 250-3000 Hz voice band on the requested side of zero IF.
         let sideband_taps = sideband_bandpass_taps(401, 250.0, 3_000.0, 96_000.0, sideband);
 
-        // The selected complex sideband becomes real audio after detection.
-        let audio_taps = lowpass_taps(101, 3_400.0, 96_000.0);
+        // Allow for the selected audio band shifted by the full +/-3 kHz BFO.
+        let audio_taps = lowpass_taps(101, 7_000.0, 96_000.0);
 
         Ok(Self {
             sideband,
+            bfo_frequency_hz: 0.0,
+            bfo_phase: 0.0,
             input_delay: vec![Complex32::new(0.0, 0.0); input_taps.len()],
             input_taps,
             input_pos: 0,
@@ -76,6 +76,22 @@ impl SsbDemodulator {
         self.sideband
     }
 
+    /// Set the audio-frequency offset applied by the product detector.
+    ///
+    /// Positive values lower the recovered audio pitch for either sideband;
+    /// negative values raise it. The phase accumulator is preserved for continuity.
+    pub fn set_bfo_frequency_hz(&mut self, frequency_hz: f32) {
+        self.bfo_frequency_hz = if frequency_hz.is_finite() {
+            frequency_hz.clamp(-3_000.0, 3_000.0)
+        } else {
+            0.0
+        };
+    }
+
+    pub fn bfo_frequency_hz(&self) -> f32 {
+        self.bfo_frequency_hz
+    }
+
     pub fn reset(&mut self) {
         self.input_delay.fill(Complex32::new(0.0, 0.0));
         self.input_pos = 0;
@@ -87,6 +103,7 @@ impl SsbDemodulator {
         self.audio_delay.fill(0.0);
         self.audio_pos = 0;
         self.audio_counter = 0;
+        self.bfo_phase = 0.0;
     }
 
     /// Process any even-length chunk of interleaved unsigned 8-bit IQ.
@@ -96,6 +113,11 @@ impl SsbDemodulator {
         }
 
         let mut audio = Vec::with_capacity(iq.len() / 50 + 8);
+        let bfo_direction = match self.sideband {
+            SsbSideband::Usb => -1.0_f32,
+            SsbSideband::Lsb => 1.0_f32,
+        };
+        let bfo_step = bfo_direction * 2.0 * PI * self.bfo_frequency_hz / 96_000.0;
 
         for pair in iq.chunks_exact(2) {
             let sample = Complex32::new(
@@ -124,9 +146,14 @@ impl SsbDemodulator {
                 &self.sideband_taps,
             );
 
+            // Apply a continuous complex BFO. The direction is reversed for
+            // LSB so a positive BFO has the same intuitive pitch direction.
+            let oscillator = Complex32::new(self.bfo_phase.cos(), self.bfo_phase.sin());
+            let shifted = selected * oscillator;
+            self.bfo_phase = (self.bfo_phase + bfo_step).rem_euclid(2.0 * PI);
+
             // The selected analytic sideband is converted to real audio.
-            // Factor 2 restores the amplitude removed by selecting one sideband.
-            let detected_audio = selected.re * 2.0;
+            let detected_audio = shifted.re * 2.0;
 
             self.audio_delay[self.audio_pos] = detected_audio;
             self.audio_pos = (self.audio_pos + 1) % self.audio_taps.len();
@@ -266,12 +293,39 @@ mod tests {
     }
 
     #[test]
+    fn bfo_is_clamped_to_supported_range() {
+        let mut demod = SsbDemodulator::new(2_400_000.0, SsbSideband::Usb).unwrap();
+        demod.set_bfo_frequency_hz(4_000.0);
+        assert_eq!(demod.bfo_frequency_hz(), 3_000.0);
+        demod.set_bfo_frequency_hz(-4_000.0);
+        assert_eq!(demod.bfo_frequency_hz(), -3_000.0);
+    }
+
+    #[test]
+    fn non_finite_bfo_resets_to_zero() {
+        let mut demod = SsbDemodulator::new(2_400_000.0, SsbSideband::Lsb).unwrap();
+        demod.set_bfo_frequency_hz(f32::NAN);
+        assert_eq!(demod.bfo_frequency_hz(), 0.0);
+    }
+
+    #[test]
     fn produces_finite_audio_from_iq_chunks() {
         for sideband in [SsbSideband::Usb, SsbSideband::Lsb] {
             let mut demod = SsbDemodulator::new(2_400_000.0, sideband).unwrap();
             let iq = vec![127_u8; 2 * 24_000];
             let audio = demod.process_iq_u8(&iq).unwrap();
             assert!(!audio.is_empty());
+            assert!(audio.iter().all(|sample| sample.is_finite()));
+        }
+    }
+
+    #[test]
+    fn bfo_processing_remains_finite() {
+        for sideband in [SsbSideband::Usb, SsbSideband::Lsb] {
+            let mut demod = SsbDemodulator::new(2_400_000.0, sideband).unwrap();
+            demod.set_bfo_frequency_hz(750.0);
+            let iq = vec![127_u8; 2 * 48_000];
+            let audio = demod.process_iq_u8(&iq).unwrap();
             assert!(audio.iter().all(|sample| sample.is_finite()));
         }
     }

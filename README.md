@@ -1,20 +1,44 @@
-# RustSDR SSB update
+# RustSDR SSB BFO update
 
-This update adds mono SSB reception in USB and LSB modes to the supplied RustSDR application.
+This update adds a live BFO (Beat Frequency Oscillator) control to the existing
+SSB USB/LSB demodulator.
 
 ## Files
 
-- `crates/rustsdr-dsp/src/ssb.rs` — new SSB DSP implementation.
-- `crates/rustsdr-app/src/main.rs` — supplied application updated with USB/LSB choices and audio-worker integration.
-- `DSP_LIB_ADDITIONS.txt` — two lines to add to the existing DSP crate root.
+- `crates/rustsdr-app/src/main.rs` — complete replacement based on the latest
+  SSB-enabled `main.rs` supplied for this update, with live BFO controls.
+- `crates/rustsdr-dsp/src/ssb.rs` — complete replacement SSB demodulator with
+  continuous complex BFO mixing.
 
-## Apply
+The existing DSP `lib.rs` should already export `SsbDemodulator` and
+`SsbSideband`; no `lib.rs` change is needed for this update.
 
-1. Back up the current files.
-2. Copy the included `main.rs` to `crates/rustsdr-app/src/main.rs`.
-3. Copy `ssb.rs` to `crates/rustsdr-dsp/src/ssb.rs`.
-4. Add the two declarations from `DSP_LIB_ADDITIONS.txt` to `crates/rustsdr-dsp/src/lib.rs`. Do not replace the rest of that file.
-5. Run:
+## BFO controls
+
+When USB or LSB is selected, the receiver panel displays:
+
+- BFO slider: -3000 Hz to +3000 Hz, in 10 Hz steps
+- Numeric BFO entry
+- -100 Hz, -10 Hz, +10 Hz, and +100 Hz adjustment buttons
+- Reset BFO
+
+The BFO is shared with the receiver worker through `Arc<AtomicI32>`, so changes
+are applied to subsequent IQ chunks while receiving. It does not retune the RF
+centre frequency. The SSB demodulator maintains a phase accumulator to avoid
+restarting the oscillator at each chunk boundary.
+
+The BFO shifts recovered audio pitch. The SSB audio low-pass cutoff was widened
+to 7 kHz so that the full +/-3 kHz offset does not immediately get removed by
+the previous 3.4 kHz filter.
+
+## Install
+
+From the RustSDR workspace root:
+
+1. Back up your current `crates/rustsdr-app/src/main.rs` and
+   `crates/rustsdr-dsp/src/ssb.rs`.
+2. Copy the two files from this bundle into the matching paths.
+3. Run:
 
 ```bash
 cargo fmt --all
@@ -23,14 +47,10 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-## Current SSB limitations
+## Notes
 
-- Requires 2.400 MS/s input, matching the existing AM/NFM/WFM DSP implementations.
-- Fixed 250–3000 Hz voice passband.
-- Tune the SDR center frequency close to the suppressed carrier; no fine BFO control yet.
-- Mono audio only. No stereo, CW mode, noise blanker, or adaptive AGC.
-- This is an initial implementation and has not been compiled or tested against the user's local workspace in this environment.
-
-## Usage
-
-Select `SSB — USB` or `SSB — LSB`, start the receiver, then press `Play Audio`. Tune close to the signal's suppressed carrier. If speech sounds unnatural or silent, adjust the center frequency in small steps; a fine BFO control is a planned follow-up.
+- This is a source update, not a claim that the code has been compiled against
+  your local workspace or tested against a live RF signal.
+- Positive BFO values lower the recovered pitch; negative values raise it.
+- If the BFO seems to affect audio quality near the ends of the range, use
+  smaller offsets. The selected SSB passband itself remains 250–3000 Hz.
