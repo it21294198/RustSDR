@@ -3,20 +3,16 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, SyncSender, TrySendError},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
-use num_complex::Complex32;
 
 use rustsdr_core::{ReceiverConfig, ReceiverState, SdrDeviceInfo};
-use rustsdr_dsp::{Spectrum, compute_spectrum};
+use rustsdr_dsp::{Spectrum, SpectrumProcessor};
 use rustsdr_hardware::{RsRtlBackend, SdrBackend};
 
 const FFT_SIZE: usize = 65_536;
 const IQ_FRAME_BYTES: usize = FFT_SIZE * 2;
-
-const MIN_DBFS: f32 = -100.0;
-const MAX_DBFS: f32 = 0.0;
 
 enum StreamMessage {
     Spectrum(Spectrum),
@@ -25,21 +21,21 @@ enum StreamMessage {
 }
 
 struct RustSdrApp {
-    // Hardware abstraction.
     backend: Arc<dyn SdrBackend>,
-
-    // Receiver configuration and state.
     config: ReceiverConfig,
     state: ReceiverState,
 
-    // Device discovery.
     devices: Vec<SdrDeviceInfo>,
     selected_device: Option<String>,
     scanning: bool,
     scan_receiver: Option<Receiver<Result<Vec<SdrDeviceInfo>, String>>>,
 
-    // Spectrum streaming.
     spectrum: Option<Spectrum>,
+    peak_hold: Vec<f32>,
+    min_dbfs: f32,
+    max_dbfs: f32,
+    zoom_factor: f32,
+    pan_position: f32,
     stream_receiver: Option<Receiver<StreamMessage>>,
     stop_flag: Option<Arc<AtomicBool>>,
 
@@ -52,7 +48,6 @@ impl RustSdrApp {
 
         Self {
             backend: Arc::new(RsRtlBackend),
-
             config: ReceiverConfig::default(),
             state: ReceiverState::Disconnected,
 
@@ -62,6 +57,11 @@ impl RustSdrApp {
             scan_receiver: None,
 
             spectrum: None,
+            peak_hold: Vec::new(),
+            min_dbfs: -100.0,
+            max_dbfs: 0.0,
+            zoom_factor: 1.0,
+            pan_position: 0.0,
             stream_receiver: None,
             stop_flag: None,
 
@@ -79,7 +79,6 @@ impl RustSdrApp {
         }
 
         let (tx, rx) = mpsc::channel();
-
         let backend = Arc::clone(&self.backend);
 
         self.scanning = true;
@@ -88,7 +87,6 @@ impl RustSdrApp {
 
         std::thread::spawn(move || {
             let result = backend.discover_devices();
-
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -120,7 +118,6 @@ impl RustSdrApp {
                         self.error = Some("No supported RTL-SDR devices found.".to_string());
                     }
                 }
-
                 Err(error) => {
                     self.error = Some(error);
                 }
@@ -129,7 +126,7 @@ impl RustSdrApp {
     }
 
     // ---------------------------------------------------------
-    // START RECEIVER
+    // START / STOP RECEIVER
     // ---------------------------------------------------------
 
     fn start_receiver(&mut self, ctx: egui::Context) {
@@ -158,13 +155,13 @@ impl RustSdrApp {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
 
-        // A bounded channel prevents unlimited spectrum-frame accumulation.
+        // A bounded channel prevents an unlimited backlog of old spectrum frames.
         let (tx, rx) = mpsc::sync_channel::<StreamMessage>(2);
 
         self.error = None;
         self.spectrum = None;
+        self.peak_hold.clear();
         self.state = ReceiverState::Running;
-
         self.stop_flag = Some(stop_flag);
         self.stream_receiver = Some(rx);
 
@@ -179,10 +176,6 @@ impl RustSdrApp {
             ctx.request_repaint();
         });
     }
-
-    // ---------------------------------------------------------
-    // STOP RECEIVER
-    // ---------------------------------------------------------
 
     fn stop_receiver(&mut self) {
         if let Some(stop_flag) = &self.stop_flag {
@@ -204,13 +197,23 @@ impl RustSdrApp {
         for message in messages {
             match message {
                 StreamMessage::Spectrum(spectrum) => {
+                    if self.peak_hold.len() != spectrum.len() {
+                        self.peak_hold = vec![f32::NEG_INFINITY; spectrum.len()];
+                    }
+
+                    for (held, current) in self
+                        .peak_hold
+                        .iter_mut()
+                        .zip(spectrum.magnitudes_dbfs.iter())
+                    {
+                        *held = held.max(*current);
+                    }
+
                     self.spectrum = Some(spectrum);
                 }
-
                 StreamMessage::Error(error) => {
                     self.error = Some(error);
                 }
-
                 StreamMessage::Stopped => {
                     self.state = if self.error.is_some() {
                         ReceiverState::Error
@@ -242,13 +245,10 @@ impl RustSdrApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (color, text) = match self.state {
                     ReceiverState::Running => (egui::Color32::LIGHT_GREEN, "● RECEIVING"),
-
                     ReceiverState::Error => (egui::Color32::LIGHT_RED, "● ERROR"),
-
                     _ if !self.devices.is_empty() => {
                         (egui::Color32::LIGHT_GREEN, "● DEVICE DETECTED")
                     }
-
                     _ => (egui::Color32::LIGHT_RED, "● NO DEVICE"),
                 };
 
@@ -294,7 +294,7 @@ impl RustSdrApp {
 
             let title = format!(
                 "{} ({:04X}:{:04X})",
-                device.name, device.vendor_id, device.product_id,
+                device.name, device.vendor_id, device.product_id
             );
 
             if self.state == ReceiverState::Running {
@@ -332,7 +332,6 @@ impl RustSdrApp {
         ui.heading("Receiver Configuration");
 
         ui.add_enabled_ui(self.state != ReceiverState::Running, |ui| {
-            // Center frequency.
             ui.horizontal(|ui| {
                 ui.label("Center frequency:");
 
@@ -342,11 +341,10 @@ impl RustSdrApp {
                     .add(egui::DragValue::new(&mut mhz).speed(0.001).suffix(" MHz"))
                     .changed()
                 {
-                    self.config.center_frequency.0 = (mhz * 1_000_000.0) as u64;
+                    self.config.center_frequency.0 = (mhz * 1_000_000.0).max(0.0) as u64;
                 }
             });
 
-            // Sample rate.
             ui.horizontal(|ui| {
                 ui.label("Sample rate:");
 
@@ -366,7 +364,6 @@ impl RustSdrApp {
                     });
             });
 
-            // Gain.
             ui.horizontal(|ui| {
                 ui.label("RF gain:");
 
@@ -404,15 +401,12 @@ impl RustSdrApp {
                     ui.spinner();
                     ui.label("Receiving IQ samples...");
                 }
-
                 ReceiverState::Idle => {
                     ui.label("Receiver stopped");
                 }
-
                 ReceiverState::Disconnected => {
                     ui.label("Disconnected");
                 }
-
                 ReceiverState::Error => {
                     ui.colored_label(egui::Color32::LIGHT_RED, "Receiver error");
                 }
@@ -424,18 +418,56 @@ impl RustSdrApp {
     // SPECTRUM DISPLAY
     // ---------------------------------------------------------
 
-    fn spectrum_panel(&self, ui: &mut egui::Ui) {
+    fn spectrum_panel(&mut self, ui: &mut egui::Ui) {
+        // Amplitude display controls.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("dBFS range:");
+
+            ui.add(egui::Slider::new(&mut self.min_dbfs, -160.0..=-21.0).text("Min"));
+
+            ui.add(egui::Slider::new(&mut self.max_dbfs, -20.0..=0.0).text("Max"));
+
+            if ui.button("Clear Peak Hold").clicked() {
+                self.peak_hold.clear();
+            }
+        });
+
+        // Frequency zoom and pan controls.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Frequency zoom:");
+
+            ui.add(
+                egui::Slider::new(&mut self.zoom_factor, 1.0..=16.0)
+                    .logarithmic(true)
+                    .suffix("×"),
+            );
+
+            ui.add_enabled(
+                self.zoom_factor > 1.001,
+                egui::Slider::new(&mut self.pan_position, -1.0..=1.0).text("Pan"),
+            );
+
+            if ui.button("Reset View").clicked() {
+                self.zoom_factor = 1.0;
+                self.pan_position = 0.0;
+            }
+        });
+
         ui.horizontal(|ui| {
             ui.heading("Spectrum Analyzer");
 
             if let Some(spectrum) = &self.spectrum {
                 ui.separator();
-
                 ui.label(format!("FFT: {}", spectrum.len()));
-
                 ui.label(format!("Resolution: {:.2} Hz", spectrum.bin_width_hz));
+                ui.label(format!("Zoom: {:.2}×", self.zoom_factor));
             }
         });
+
+        let min_dbfs = self.min_dbfs;
+        let max_dbfs = self.max_dbfs;
+        let zoom_factor = self.zoom_factor;
+        let pan_position = self.pan_position;
 
         let (response, painter) = ui.allocate_painter(
             egui::vec2(ui.available_width(), 320.0),
@@ -443,7 +475,6 @@ impl RustSdrApp {
         );
 
         let rect = response.rect;
-
         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(12, 19, 29));
 
         let plot = egui::Rect::from_min_max(
@@ -464,7 +495,7 @@ impl RustSdrApp {
                 egui::Stroke::new(1.0, grid),
             );
 
-            let db = MAX_DBFS - fraction * (MAX_DBFS - MIN_DBFS);
+            let db = max_dbfs - fraction * (max_dbfs - min_dbfs);
 
             painter.text(
                 egui::pos2(rect.left() + 4.0, y),
@@ -490,18 +521,41 @@ impl RustSdrApp {
             let count = spectrum.len();
 
             if count >= 2 {
-                let points: Vec<egui::Pos2> = spectrum
-                    .magnitudes_dbfs
+                // Calculate the visible FFT-bin range.
+                // pan_position -1 = left edge, 0 = center, +1 = right edge.
+                let visible_bins = ((count as f32 / zoom_factor).round() as usize).clamp(2, count);
+
+                let maximum_start = count - visible_bins;
+                let centered_start = maximum_start as f32 / 2.0;
+                let pan_offset = pan_position.clamp(-1.0, 1.0) * centered_start;
+
+                let start_index = (centered_start + pan_offset)
+                    .round()
+                    .clamp(0.0, maximum_start as f32) as usize;
+
+                let end_index = start_index + visible_bins;
+                let visible_count = visible_bins;
+
+                let x_for_index = |index: usize| {
+                    let relative =
+                        index.saturating_sub(start_index) as f32 / (visible_count - 1) as f32;
+
+                    plot.left() + relative * plot.width()
+                };
+
+                let y_for_db = |db: f32| {
+                    let normalized = ((db - min_dbfs) / (max_dbfs - min_dbfs)).clamp(0.0, 1.0);
+
+                    plot.bottom() - normalized * plot.height()
+                };
+
+                // Current spectrum trace, restricted to the visible range.
+                let points: Vec<egui::Pos2> = spectrum.magnitudes_dbfs[start_index..end_index]
                     .iter()
                     .enumerate()
-                    .map(|(index, db)| {
-                        let x = plot.left() + index as f32 / (count - 1) as f32 * plot.width();
-
-                        let normalized = ((*db - MIN_DBFS) / (MAX_DBFS - MIN_DBFS)).clamp(0.0, 1.0);
-
-                        let y = plot.bottom() - normalized * plot.height();
-
-                        egui::pos2(x, y)
+                    .map(|(relative_index, db)| {
+                        let index = start_index + relative_index;
+                        egui::pos2(x_for_index(index), y_for_db(*db))
                     })
                     .collect();
 
@@ -510,41 +564,63 @@ impl RustSdrApp {
                     egui::Stroke::new(1.5, egui::Color32::from_rgb(50, 220, 150)),
                 ));
 
-                // Peak marker.
-                if let Some((peak_index, peak_frequency, peak_dbfs)) = spectrum.peak() {
-                    let peak_x =
-                        plot.left() + peak_index as f32 / (count - 1) as f32 * plot.width();
+                // Peak Hold trace, using the same visible FFT-bin range.
+                if self.peak_hold.len() == count {
+                    let peak_points: Vec<egui::Pos2> = self.peak_hold[start_index..end_index]
+                        .iter()
+                        .enumerate()
+                        .map(|(relative_index, db)| {
+                            let index = start_index + relative_index;
+                            egui::pos2(x_for_index(index), y_for_db(*db))
+                        })
+                        .collect();
 
-                    painter.line_segment(
-                        [
-                            egui::pos2(peak_x, plot.top()),
-                            egui::pos2(peak_x, plot.bottom()),
-                        ],
-                        egui::Stroke::new(1.0, egui::Color32::YELLOW),
-                    );
-
-                    painter.text(
-                        egui::pos2(peak_x, plot.top() + 8.0),
-                        egui::Align2::CENTER_TOP,
-                        format!(
-                            "{:.3} MHz | {:.1} dBFS",
-                            peak_frequency / 1_000_000.0,
-                            peak_dbfs
-                        ),
-                        egui::FontId::monospace(10.0),
-                        egui::Color32::YELLOW,
-                    );
+                    painter.add(egui::Shape::line(
+                        peak_points,
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(255, 170, 50)),
+                    ));
                 }
 
-                // Frequency labels.
-                let start = spectrum.frequency_at(0).unwrap();
-                let center = spectrum.center_frequency_hz;
-                let end = spectrum.frequency_at(count - 1).unwrap();
+                // Current-frame peak marker, only when it is in view.
+                if let Some((peak_index, peak_frequency, peak_dbfs)) = spectrum.peak() {
+                    if (start_index..end_index).contains(&peak_index) {
+                        let peak_x = x_for_index(peak_index);
+
+                        painter.line_segment(
+                            [
+                                egui::pos2(peak_x, plot.top()),
+                                egui::pos2(peak_x, plot.bottom()),
+                            ],
+                            egui::Stroke::new(1.0, egui::Color32::YELLOW),
+                        );
+
+                        painter.text(
+                            egui::pos2(peak_x, plot.top() + 8.0),
+                            egui::Align2::CENTER_TOP,
+                            format!(
+                                "{:.3} MHz | {:.1} dBFS",
+                                peak_frequency / 1_000_000.0,
+                                peak_dbfs
+                            ),
+                            egui::FontId::monospace(10.0),
+                            egui::Color32::YELLOW,
+                        );
+                    }
+                }
+
+                // Frequency labels for the currently visible spectrum.
+                let start_frequency = spectrum.frequency_at(start_index).unwrap_or(0.0);
+
+                let center_index = start_index + (visible_count - 1) / 2;
+
+                let center_frequency = spectrum.frequency_at(center_index).unwrap_or(0.0);
+
+                let end_frequency = spectrum.frequency_at(end_index - 1).unwrap_or(0.0);
 
                 let labels = [
-                    (plot.left(), start),
-                    (plot.center().x, center),
-                    (plot.right(), end),
+                    (plot.left(), start_frequency),
+                    (plot.center().x, center_frequency),
+                    (plot.right(), end_frequency),
                 ];
 
                 for (x, frequency) in labels {
@@ -556,6 +632,13 @@ impl RustSdrApp {
                         text_color,
                     );
                 }
+
+                let visible_span_hz = (visible_count - 1) as f64 * spectrum.bin_width_hz;
+
+                ui.label(format!(
+                    "Visible bandwidth: {:.3} kHz",
+                    visible_span_hz / 1_000.0
+                ));
             }
         } else {
             painter.text(
@@ -567,7 +650,14 @@ impl RustSdrApp {
             );
         }
 
-        ui.label("Y axis: dBFS | X axis: Frequency");
+        ui.horizontal(|ui| {
+            ui.label("Y axis: dBFS | X axis: Frequency");
+            ui.separator();
+
+            ui.colored_label(egui::Color32::from_rgb(50, 220, 150), "● Live");
+
+            ui.colored_label(egui::Color32::from_rgb(255, 170, 50), "● Peak Hold");
+        });
     }
 
     // ---------------------------------------------------------
@@ -594,6 +684,54 @@ impl RustSdrApp {
     }
 }
 
+/// Accumulates incoming IQ bytes without shifting the buffer after
+/// every FFT frame.
+struct IqBuffer {
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl IqBuffer {
+    fn new(frame_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(frame_bytes * 4),
+            offset: 0,
+        }
+    }
+
+    fn push(&mut self, data: &[u8], frame_bytes: usize) {
+        // Reclaim consumed space occasionally. This avoids the repeated
+        // memmove caused by Vec::drain(..) for every frame.
+        if self.offset > 0 && (self.offset >= frame_bytes * 4 || self.offset == self.bytes.len()) {
+            let remaining = self.bytes.len() - self.offset;
+            self.bytes.copy_within(self.offset.., 0);
+            self.bytes.truncate(remaining);
+            self.offset = 0;
+        }
+
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn next_frame(&self, frame_bytes: usize) -> Option<&[u8]> {
+        let available = self.bytes.len().saturating_sub(self.offset);
+
+        if available < frame_bytes {
+            return None;
+        }
+
+        Some(&self.bytes[self.offset..self.offset + frame_bytes])
+    }
+
+    fn consume_frame(&mut self, frame_bytes: usize) {
+        self.offset += frame_bytes;
+
+        if self.offset >= self.bytes.len() {
+            self.bytes.clear();
+            self.offset = 0;
+        }
+    }
+}
+
 // -------------------------------------------------------------
 // BACKGROUND RECEIVER WORKER
 // -------------------------------------------------------------
@@ -610,61 +748,91 @@ fn run_receiver(
         backend.name()
     );
 
-    // The backend handles device opening and configuration.
     let mut stream = backend.open_stream(device_index, config)?;
 
     println!("[HARDWARE] IQ streaming started");
 
-    let mut pending = Vec::<u8>::with_capacity(IQ_FRAME_BYTES * 2);
+    let mut processor = SpectrumProcessor::new(FFT_SIZE)?;
+    let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
+
+    let mut processed_frames = 0_u64;
+    let mut total_processing_time = Duration::ZERO;
+    let mut measurement_start = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let Some(chunk) = stream.read_chunk()? else {
-            break;
+        // This is the missing read operation: fetch the next chunk from
+        // the active hardware stream.
+        let chunk = match stream.read_chunk()? {
+            Some(chunk) => chunk,
+            None => break,
         };
 
-        pending.extend_from_slice(&chunk);
+        if chunk.is_empty() {
+            continue;
+        }
 
-        // Process complete FFT frames.
-        while pending.len() >= IQ_FRAME_BYTES {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
+        iq_buffer.push(&chunk, IQ_FRAME_BYTES);
 
-            let complex_samples: Vec<Complex32> = pending[..IQ_FRAME_BYTES]
-                .chunks_exact(2)
-                .map(|pair| {
-                    let i = (pair[0] as f32 - 127.5) / 127.5;
-                    let q = (pair[1] as f32 - 127.5) / 127.5;
+        while !stop.load(Ordering::Relaxed) {
+            let processing_start = Instant::now();
 
-                    Complex32::new(i, q)
-                })
-                .collect();
+            // Process the frame while it is borrowed from the accumulator.
+            let spectrum = {
+                let Some(iq_frame) = iq_buffer.next_frame(IQ_FRAME_BYTES) else {
+                    break;
+                };
 
-            // Consume the IQ bytes used for this FFT frame.
-            pending.drain(..IQ_FRAME_BYTES);
+                processor.process_iq_u8(
+                    iq_frame,
+                    config.center_frequency.0 as f64,
+                    config.sample_rate.0 as f64,
+                )?
+            };
 
-            let spectrum = compute_spectrum(
-                &complex_samples,
-                config.center_frequency.0 as f64,
-                config.sample_rate.0 as f64,
-            )?;
+            total_processing_time += processing_start.elapsed();
+            processed_frames += 1;
 
-            // Don't block USB acquisition if the GUI is busy.
+            // The frame borrow has ended, so the accumulator can advance.
+            iq_buffer.consume_frame(IQ_FRAME_BYTES);
+
             match tx.try_send(StreamMessage::Spectrum(spectrum)) {
                 Ok(()) => {}
 
                 Err(TrySendError::Full(_)) => {
-                    // Drop this spectrum frame.
+                    // The GUI is behind. Drop this stale spectrum frame.
                 }
 
                 Err(TrySendError::Disconnected(_)) => {
-                    stream.stop();
-                    return Ok(());
+                    stop.store(true, Ordering::Relaxed);
+                    break;
                 }
+            }
+
+            if processed_frames >= 100 {
+                let average_ms =
+                    total_processing_time.as_secs_f64() * 1000.0 / processed_frames as f64;
+
+                let elapsed_seconds = measurement_start.elapsed().as_secs_f64();
+
+                let processing_rate = if elapsed_seconds > 0.0 {
+                    processed_frames as f64 / elapsed_seconds
+                } else {
+                    0.0
+                };
+
+                println!(
+                    "[DSP] Average processing: {:.3} ms | Rate: {:.1} FFT frames/s",
+                    average_ms, processing_rate
+                );
+
+                processed_frames = 0;
+                total_processing_time = Duration::ZERO;
+                measurement_start = Instant::now();
             }
         }
     }
 
+    // Stop the hardware stream before returning.
     stream.stop();
 
     println!("[HARDWARE] IQ streaming stopped");
@@ -694,11 +862,8 @@ impl eframe::App for RustSdrApp {
             });
 
             ui.separator();
-
             self.spectrum_panel(ui);
-
             ui.separator();
-
             self.waterfall_panel(ui);
         });
     }
