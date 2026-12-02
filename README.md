@@ -1,23 +1,25 @@
-# RustSDR — Adjustable audio squelch update
+# RustSDR — FM Automatic Frequency Control (AFC)
 
-This update builds on the CW + resizable UI package. It preserves CW, SSB bandwidth selection, BFO, SSB AGC, and the adjustable hardware/spectrum/waterfall panels.
+This update builds on the RF channel-level meter / RF squelch bundle and preserves the existing CW, SSB, BFO, AGC, audio squelch, RF squelch, and resizable spectrum/waterfall UI.
 
-## New feature: audio squelch
+## New feature
 
-- Live enable/disable control.
-- Adjustable gate threshold from -80 to -20 dBFS.
-- 3 dB hysteresis helps prevent rapid switching near the threshold.
-- Smoothed opening and closing to reduce clicks.
-- Applies to demodulated WFM, NFM, AM, SSB, and CW audio.
-- Default is disabled.
+- Live AFC toggle for WFM and NFM.
+- Estimates residual frequency offset from mean instantaneous IQ phase increments.
+- Removes per-chunk I/Q mean to reduce DC-offset influence.
+- Smooths the estimate, then adjusts the RTL-SDR tuner at most every 250 ms.
+- Limits each correction step to 500 Hz and total correction to ±25 kHz.
+- Displays estimated residual offset in Hz.
+- Manual tuning resets AFC correction and its estimate.
+- AFC is disabled by default and is unavailable for AM, SSB, and CW.
 
-**Important distinction:** this first implementation is an audio-level noise gate, not a true RF squelch based on carrier-to-noise ratio or tuner RSSI. It can suppress quiet speech if the threshold is set too high. Start around -50 dBFS and adjust carefully.
+## Important limitations
+
+This is a first-pass AFC intended for FM channels. FM program audio can have a non-zero short-window average frequency deviation, and weak signals/noise can corrupt phase-based estimates. The smoothing, deadband, update interval, and correction limits reduce but do not eliminate this risk. If the displayed offset wanders or the station drifts, turn AFC off. Do not use it as a calibrated frequency reference. The implementation has not been validated against live RF captures.
 
 ## Files
 
-Replace `crates/rustsdr-app/src/main.rs`. The DSP file `crates/rustsdr-dsp/src/ssb.rs` is included unchanged to keep the update self-contained and preserve the preceding CW/SSB implementation.
-
-No `lib.rs` changes are needed.
+Replace `crates/rustsdr-app/src/main.rs`. The included `crates/rustsdr-dsp/src/ssb.rs` is unchanged and is present only to keep the update bundle consistent with the previous release. No `lib.rs` changes are needed.
 
 ## Build and test
 
@@ -28,4 +30,4 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-The archive is generated from the previous CW/resizable source bundle. It has not been compiled against your local workspace; run the checks above before relying on it.
+The source archive is generated from the previous RF S-meter update. The AFC helper includes synthetic-tone unit tests. The complete workspace has not been compiled in this environment; run the commands above locally before using the feature.

@@ -130,6 +130,11 @@ struct RustSdrApp {
     ssb_agc_enabled: Arc<AtomicBool>,
     audio_squelch_enabled: Arc<AtomicBool>,
     audio_squelch_threshold_dbfs: Arc<AtomicI32>,
+    rf_squelch_enabled: Arc<AtomicBool>,
+    rf_squelch_threshold_dbfs: Arc<AtomicI32>,
+    channel_level_dbfs_x10: Arc<AtomicI32>,
+    afc_enabled: Arc<AtomicBool>,
+    afc_offset_hz: Arc<AtomicI32>,
 
     error: Option<String>,
 }
@@ -183,6 +188,11 @@ impl RustSdrApp {
             ssb_agc_enabled: Arc::new(AtomicBool::new(true)),
             audio_squelch_enabled: Arc::new(AtomicBool::new(false)),
             audio_squelch_threshold_dbfs: Arc::new(AtomicI32::new(-50)),
+            rf_squelch_enabled: Arc::new(AtomicBool::new(false)),
+            rf_squelch_threshold_dbfs: Arc::new(AtomicI32::new(-90)),
+            channel_level_dbfs_x10: Arc::new(AtomicI32::new(-1200)),
+            afc_enabled: Arc::new(AtomicBool::new(false)),
+            afc_offset_hz: Arc::new(AtomicI32::new(0)),
 
             error: None,
         }
@@ -283,6 +293,11 @@ impl RustSdrApp {
         let ssb_agc_enabled = Arc::clone(&self.ssb_agc_enabled);
         let audio_squelch_enabled = Arc::clone(&self.audio_squelch_enabled);
         let audio_squelch_threshold_dbfs = Arc::clone(&self.audio_squelch_threshold_dbfs);
+        let rf_squelch_enabled = Arc::clone(&self.rf_squelch_enabled);
+        let rf_squelch_threshold_dbfs = Arc::clone(&self.rf_squelch_threshold_dbfs);
+        let channel_level_dbfs_x10 = Arc::clone(&self.channel_level_dbfs_x10);
+        let afc_enabled = Arc::clone(&self.afc_enabled);
+        let afc_offset_hz = Arc::clone(&self.afc_offset_hz);
         self.bfo_frequency_hz.store(0, Ordering::Relaxed);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -295,6 +310,8 @@ impl RustSdrApp {
         self.error = None;
         self.spectrum = None;
         self.peak_hold.clear();
+        self.channel_level_dbfs_x10.store(-1200, Ordering::Relaxed);
+        self.afc_offset_hz.store(0, Ordering::Relaxed);
         self.state = ReceiverState::Running;
         self.stop_flag = Some(stop_flag);
         self.stream_receiver = Some(rx);
@@ -316,6 +333,11 @@ impl RustSdrApp {
                 ssb_agc_enabled,
                 audio_squelch_enabled,
                 audio_squelch_threshold_dbfs,
+                rf_squelch_enabled,
+                rf_squelch_threshold_dbfs,
+                channel_level_dbfs_x10,
+                afc_enabled,
+                afc_offset_hz,
                 &tx,
             );
 
@@ -970,6 +992,55 @@ impl RustSdrApp {
                 .store(threshold, Ordering::Relaxed);
         });
         ui.small("Closes the audio during quiet/noisy passages. This measures demodulated audio level, not RF signal strength.");
+
+        // Relative channel power meter and RF-level squelch.
+        let channel_level = self.channel_level_dbfs_x10.load(Ordering::Relaxed) as f32 / 10.0;
+        let meter_fraction = ((channel_level + 120.0) / 120.0).clamp(0.0, 1.0);
+        ui.horizontal(|ui| {
+            ui.label("Channel level:");
+            ui.add(
+                egui::ProgressBar::new(meter_fraction)
+                    .desired_width(150.0)
+                    .text(format!("{channel_level:.1} dBFS")),
+            );
+        });
+        ui.small("Relative FFT channel power; not calibrated RSSI or S-units.");
+        ui.horizontal_wrapped(|ui| {
+            let mut enabled = self.rf_squelch_enabled.load(Ordering::Relaxed);
+            if ui.checkbox(&mut enabled, "RF squelch").changed() {
+                self.rf_squelch_enabled.store(enabled, Ordering::Relaxed);
+            }
+            let mut threshold = self.rf_squelch_threshold_dbfs.load(Ordering::Relaxed);
+            ui.add_enabled(
+                enabled,
+                egui::Slider::new(&mut threshold, -120..=-20)
+                    .suffix(" dBFS")
+                    .text("RF threshold"),
+            );
+            self.rf_squelch_threshold_dbfs
+                .store(threshold, Ordering::Relaxed);
+        });
+        ui.small("Uses power in the tuned channel's FFT bandwidth. Set the threshold above the noise floor and below the wanted signal.");
+
+        // FM automatic frequency control. This estimates the mean instantaneous
+        // frequency offset from IQ phase increments and gently corrects the tuner.
+        let fm_mode = matches!(
+            self.demodulation_mode,
+            DemodulationMode::Wfm | DemodulationMode::Nfm
+        );
+        let mut afc = self.afc_enabled.load(Ordering::Relaxed);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(fm_mode, egui::Checkbox::new(&mut afc, "FM AFC"))
+                .changed()
+            {
+                self.afc_enabled.store(afc, Ordering::Relaxed);
+                self.afc_offset_hz.store(0, Ordering::Relaxed);
+            }
+            let offset = self.afc_offset_hz.load(Ordering::Relaxed);
+            ui.label(format!("Estimated residual offset: {offset:+} Hz"));
+        });
+        ui.small("AFC is available for WFM/NFM. It slowly corrects tuner offset (up to ±25 kHz); disable it if tuning drifts on weak or unusual signals.");
 
         // SSB AGC can be toggled live while the receiver is running.
         if matches!(
@@ -1882,6 +1953,11 @@ fn run_receiver(
     ssb_agc_enabled: Arc<AtomicBool>,
     audio_squelch_enabled: Arc<AtomicBool>,
     audio_squelch_threshold_dbfs: Arc<AtomicI32>,
+    rf_squelch_enabled: Arc<AtomicBool>,
+    rf_squelch_threshold_dbfs: Arc<AtomicI32>,
+    channel_level_dbfs_x10: Arc<AtomicI32>,
+    afc_enabled: Arc<AtomicBool>,
+    afc_offset_hz: Arc<AtomicI32>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     println!(
@@ -1933,8 +2009,13 @@ fn run_receiver(
     let mut was_audio_enabled = false;
     let mut squelch_gain = 0.0_f32;
     let mut squelch_open = false;
+    let mut rf_gate_gain = 0.0_f32;
+    let mut rf_gate_open = false;
     let mut iq_buffer = IqBuffer::new(IQ_FRAME_BYTES);
     let mut current_center_frequency_hz = config.center_frequency.0;
+    let mut afc_correction_hz = 0_i64;
+    let mut afc_smoothed_offset_hz = 0.0_f32;
+    let mut afc_last_update = Instant::now();
 
     let mut processed_frames = 0_u64;
     let mut total_processing_time = Duration::ZERO;
@@ -1948,6 +2029,10 @@ fn run_receiver(
                 Ok(ReceiverCommand::Tune(frequency_hz)) => {
                     stream.tune(frequency_hz)?;
                     current_center_frequency_hz = frequency_hz;
+                    afc_correction_hz = 0;
+                    afc_smoothed_offset_hz = 0.0;
+                    afc_last_update = Instant::now();
+                    afc_offset_hz.store(0, Ordering::Relaxed);
                     if let Some(demodulator) = &mut wfm_demodulator {
                         demodulator.reset();
                     }
@@ -1965,6 +2050,9 @@ fn run_receiver(
                     }
                     squelch_gain = 0.0;
                     squelch_open = false;
+                    rf_gate_gain = 0.0;
+                    rf_gate_open = false;
+                    channel_level_dbfs_x10.store(-1200, Ordering::Relaxed);
                     let _ = tx.send(StreamMessage::Tuned(frequency_hz));
                 }
                 Err(TryRecvError::Empty) => break,
@@ -1980,6 +2068,49 @@ fn run_receiver(
 
         if chunk.is_empty() {
             continue;
+        }
+
+        let afc_mode = matches!(
+            demodulation_mode,
+            DemodulationMode::Wfm | DemodulationMode::Nfm
+        );
+        if afc_mode && afc_enabled.load(Ordering::Relaxed) {
+            if let Some(offset_hz) = estimate_iq_frequency_offset_hz(&chunk, config.sample_rate.0) {
+                // Smooth short-term modulation/audio bias before making a tuner correction.
+                afc_smoothed_offset_hz = 0.92 * afc_smoothed_offset_hz + 0.08 * offset_hz;
+                afc_offset_hz.store(afc_smoothed_offset_hz.round() as i32, Ordering::Relaxed);
+
+                // Limit update cadence and step size to avoid audible tuning jumps.
+                if afc_last_update.elapsed() >= Duration::from_millis(250) {
+                    let residual = afc_smoothed_offset_hz;
+                    if residual.abs() >= 120.0 {
+                        let requested_step = (residual * 0.20).round() as i64;
+                        let step = requested_step.clamp(-500, 500);
+                        let next_correction = (afc_correction_hz + step).clamp(-25_000, 25_000);
+                        let actual_step = next_correction - afc_correction_hz;
+                        if actual_step != 0 {
+                            let hardware_frequency = (current_center_frequency_hz as i128
+                                + next_correction as i128)
+                                .clamp(1, u32::MAX as i128)
+                                as u32;
+                            stream.tune(hardware_frequency as u64)?;
+                            afc_correction_hz = next_correction;
+                            if let Some(demodulator) = &mut wfm_demodulator {
+                                demodulator.reset();
+                            }
+                            if let Some(demodulator) = &mut nfm_demodulator {
+                                demodulator.reset();
+                            }
+                            if let Ok(mut queue) = audio_queue.lock() {
+                                queue.clear();
+                            }
+                        }
+                    }
+                    afc_last_update = Instant::now();
+                }
+            }
+        } else if !afc_enabled.load(Ordering::Relaxed) {
+            afc_offset_hz.store(0, Ordering::Relaxed);
         }
 
         let audio_now_enabled = audio_enabled.load(Ordering::Relaxed);
@@ -2028,6 +2159,22 @@ fn run_receiver(
                         squelch_gain = 1.0;
                         squelch_open = true;
                     }
+
+                    if rf_squelch_enabled.load(Ordering::Relaxed) {
+                        let measured_level =
+                            channel_level_dbfs_x10.load(Ordering::Relaxed) as f32 / 10.0;
+                        let threshold = rf_squelch_threshold_dbfs.load(Ordering::Relaxed) as f32;
+                        apply_rf_squelch(
+                            &mut samples,
+                            measured_level,
+                            threshold,
+                            &mut rf_gate_gain,
+                            &mut rf_gate_open,
+                        );
+                    } else {
+                        rf_gate_gain = 1.0;
+                        rf_gate_open = true;
+                    }
                     if let Ok(mut queue) = audio_queue.lock() {
                         queue.extend(samples);
                         if queue.len() > MAX_AUDIO_QUEUE_SAMPLES {
@@ -2064,6 +2211,20 @@ fn run_receiver(
 
             // The frame borrow has ended, so the accumulator can advance.
             iq_buffer.consume_frame(IQ_FRAME_BYTES);
+
+            let channel_bandwidth_hz = match demodulation_mode {
+                DemodulationMode::Wfm => 180_000.0,
+                DemodulationMode::Nfm => nfm_bandwidth.channel_bandwidth_hz() as f64,
+                DemodulationMode::Am => 10_000.0,
+                DemodulationMode::SsbUsb | DemodulationMode::SsbLsb => 6_000.0,
+                DemodulationMode::Cw => 1_000.0,
+            };
+            let channel_level = estimate_channel_level_dbfs(
+                &spectrum,
+                current_center_frequency_hz as f64,
+                channel_bandwidth_hz,
+            );
+            channel_level_dbfs_x10.store((channel_level * 10.0).round() as i32, Ordering::Relaxed);
 
             match tx.try_send(StreamMessage::Spectrum(spectrum)) {
                 Ok(()) => {}
@@ -2109,6 +2270,215 @@ fn run_receiver(
     println!("[HARDWARE] IQ streaming stopped");
 
     Ok(())
+}
+
+// -------------------------------------------------------------
+// FM AUTOMATIC FREQUENCY CONTROL (AFC)
+// -------------------------------------------------------------
+
+/// Estimate mean instantaneous frequency offset from unsigned 8-bit IQ samples.
+/// The per-chunk I/Q mean is removed first to reduce tuner DC-offset influence.
+/// Returns None for too-short or near-zero-energy chunks.
+fn estimate_iq_frequency_offset_hz(iq: &[u8], sample_rate_hz: u32) -> Option<f32> {
+    let pairs = iq.len() / 2;
+    if pairs < 16 || sample_rate_hz == 0 {
+        return None;
+    }
+
+    let mut mean_i = 0.0_f64;
+    let mut mean_q = 0.0_f64;
+    for pair in iq[..pairs * 2].chunks_exact(2) {
+        mean_i += pair[0] as f64;
+        mean_q += pair[1] as f64;
+    }
+    mean_i /= pairs as f64;
+    mean_q /= pairs as f64;
+
+    let mut previous: Option<(f64, f64)> = None;
+    let mut phase_sum = 0.0_f64;
+    let mut power_sum = 0.0_f64;
+    let mut count = 0_usize;
+
+    for pair in iq[..pairs * 2].chunks_exact(2) {
+        let i = pair[0] as f64 - mean_i;
+        let q = pair[1] as f64 - mean_q;
+        power_sum += i * i + q * q;
+
+        if let Some((prev_i, prev_q)) = previous {
+            let cross = prev_i * q - prev_q * i;
+            let dot = prev_i * i + prev_q * q;
+            phase_sum += cross.atan2(dot);
+            count += 1;
+        }
+        previous = Some((i, q));
+    }
+
+    if count == 0 || power_sum / (pairs as f64) < 4.0 {
+        return None;
+    }
+
+    let mean_phase_step = phase_sum / count as f64;
+    let offset_hz = mean_phase_step * sample_rate_hz as f64 / (2.0 * std::f64::consts::PI);
+    if !offset_hz.is_finite() {
+        return None;
+    }
+    Some(offset_hz as f32)
+}
+
+#[cfg(test)]
+mod afc_tests {
+    use super::estimate_iq_frequency_offset_hz;
+
+    fn make_tone(offset_hz: f64, sample_rate_hz: f64, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(count * 2);
+        for n in 0..count {
+            let phase = 2.0 * std::f64::consts::PI * offset_hz * n as f64 / sample_rate_hz;
+            let i = (127.5 + 65.0 * phase.cos()).round().clamp(0.0, 255.0) as u8;
+            let q = (127.5 + 65.0 * phase.sin()).round().clamp(0.0, 255.0) as u8;
+            bytes.push(i);
+            bytes.push(q);
+        }
+        bytes
+    }
+
+    #[test]
+    fn estimates_positive_frequency_offset() {
+        let iq = make_tone(2_000.0, 2_400_000.0, 24_000);
+        let estimate = estimate_iq_frequency_offset_hz(&iq, 2_400_000).unwrap();
+        assert!((estimate - 2_000.0).abs() < 15.0, "estimate={estimate}");
+    }
+
+    #[test]
+    fn estimates_negative_frequency_offset() {
+        let iq = make_tone(-3_500.0, 2_400_000.0, 24_000);
+        let estimate = estimate_iq_frequency_offset_hz(&iq, 2_400_000).unwrap();
+        assert!((estimate + 3_500.0).abs() < 15.0, "estimate={estimate}");
+    }
+
+    #[test]
+    fn rejects_short_or_invalid_input() {
+        assert!(estimate_iq_frequency_offset_hz(&[127; 20], 2_400_000).is_none());
+        assert!(estimate_iq_frequency_offset_hz(&[127; 100], 0).is_none());
+    }
+}
+
+// -------------------------------------------------------------
+// RF CHANNEL POWER METER AND RF SQUELCH
+// -------------------------------------------------------------
+
+/// Estimate integrated power in a frequency window around the tuned channel.
+/// Spectrum values are dBFS per FFT bin; this returns a relative channel-power
+/// estimate and is not a calibrated receiver RSSI measurement.
+fn estimate_channel_level_dbfs(
+    spectrum: &Spectrum,
+    center_frequency_hz: f64,
+    channel_bandwidth_hz: f64,
+) -> f32 {
+    if spectrum.len() == 0
+        || !spectrum.bin_width_hz.is_finite()
+        || spectrum.bin_width_hz <= 0.0
+        || !channel_bandwidth_hz.is_finite()
+        || channel_bandwidth_hz <= 0.0
+    {
+        return -120.0;
+    }
+
+    let Some(first_frequency_hz) = spectrum.frequency_at(0) else {
+        return -120.0;
+    };
+
+    let center_index =
+        ((center_frequency_hz - first_frequency_hz) / spectrum.bin_width_hz).round() as isize;
+    let half_width_bins = (channel_bandwidth_hz / (2.0 * spectrum.bin_width_hz))
+        .ceil()
+        .max(1.0) as isize;
+    let start = (center_index - half_width_bins).clamp(0, spectrum.len() as isize) as usize;
+    let end = (center_index + half_width_bins + 1).clamp(0, spectrum.len() as isize) as usize;
+
+    if start >= end {
+        return -120.0;
+    }
+
+    let mut power_sum = 0.0_f64;
+    let mut count = 0_usize;
+    for level_dbfs in &spectrum.magnitudes_dbfs[start..end] {
+        if level_dbfs.is_finite() {
+            power_sum += 10.0_f64.powf(*level_dbfs as f64 / 10.0);
+            count += 1;
+        }
+    }
+
+    if count == 0 || power_sum <= 0.0 {
+        return -120.0;
+    }
+
+    (10.0 * (power_sum / count as f64).log10()) as f32
+}
+
+/// Gate demodulated audio using the measured RF channel level.
+/// 3 dB hysteresis and a short ramp avoid chatter and abrupt clicks.
+fn apply_rf_squelch(
+    samples: &mut [f32],
+    measured_level_dbfs: f32,
+    threshold_dbfs: f32,
+    gate_gain: &mut f32,
+    gate_open: &mut bool,
+) {
+    if samples.is_empty() {
+        return;
+    }
+
+    if *gate_open {
+        if measured_level_dbfs < threshold_dbfs - 3.0 {
+            *gate_open = false;
+        }
+    } else if measured_level_dbfs >= threshold_dbfs {
+        *gate_open = true;
+    }
+
+    let target = if *gate_open { 1.0_f32 } else { 0.0_f32 };
+    const AUDIO_RATE_HZ: f32 = 48_000.0;
+    let time_constant = if target > *gate_gain {
+        0.012_f32
+    } else {
+        0.100_f32
+    };
+    let alpha = (-1.0 / (AUDIO_RATE_HZ * time_constant)).exp();
+
+    for sample in samples {
+        *gate_gain = alpha * *gate_gain + (1.0 - alpha) * target;
+        *sample *= *gate_gain;
+    }
+}
+
+#[cfg(test)]
+mod rf_squelch_tests {
+    use super::apply_rf_squelch;
+
+    #[test]
+    fn opens_and_closes_with_three_db_hysteresis() {
+        let mut gain = 0.0;
+        let mut open = false;
+        let mut samples = vec![0.2; 4800];
+        apply_rf_squelch(&mut samples, -55.0, -60.0, &mut gain, &mut open);
+        assert!(open);
+        assert!(gain > 0.9);
+
+        let mut below_threshold_but_inside_hysteresis = vec![0.2; 480];
+        apply_rf_squelch(
+            &mut below_threshold_but_inside_hysteresis,
+            -62.0,
+            -60.0,
+            &mut gain,
+            &mut open,
+        );
+        assert!(open);
+
+        let mut quiet = vec![0.2; 4800];
+        apply_rf_squelch(&mut quiet, -64.0, -60.0, &mut gain, &mut open);
+        assert!(!open);
+        assert!(gain < 0.1);
+    }
 }
 
 // -------------------------------------------------------------
