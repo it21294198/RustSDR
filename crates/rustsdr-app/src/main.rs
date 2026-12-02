@@ -122,6 +122,7 @@ struct RustSdrApp {
     audio_output_sample_rate: u32,
     // Shared with the receiver worker so BFO changes take effect live.
     bfo_frequency_hz: Arc<AtomicI32>,
+    ssb_agc_enabled: Arc<AtomicBool>,
 
     error: Option<String>,
 }
@@ -169,6 +170,7 @@ impl RustSdrApp {
             audio_stream: None,
             audio_output_sample_rate: FM_AUDIO_SAMPLE_RATE,
             bfo_frequency_hz: Arc::new(AtomicI32::new(0)),
+            ssb_agc_enabled: Arc::new(AtomicBool::new(true)),
 
             error: None,
         }
@@ -262,6 +264,7 @@ impl RustSdrApp {
         let audio_enabled = Arc::clone(&self.audio_enabled);
         let audio_queue = Arc::clone(&self.audio_queue);
         let bfo_frequency_hz = Arc::clone(&self.bfo_frequency_hz);
+        let ssb_agc_enabled = Arc::clone(&self.ssb_agc_enabled);
         self.bfo_frequency_hz.store(0, Ordering::Relaxed);
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -292,6 +295,7 @@ impl RustSdrApp {
                 audio_enabled,
                 audio_queue,
                 bfo_frequency_hz,
+                ssb_agc_enabled,
                 &tx,
             );
 
@@ -893,6 +897,21 @@ impl RustSdrApp {
             if self.state == ReceiverState::Running {
                 ui.small("Stop the receiver to change the SSB filter bandwidth.");
             }
+        }
+
+        // SSB AGC can be toggled live while the receiver is running.
+        if matches!(
+            self.demodulation_mode,
+            DemodulationMode::SsbUsb | DemodulationMode::SsbLsb
+        ) {
+            let mut agc_enabled = self.ssb_agc_enabled.load(Ordering::Relaxed);
+            if ui
+                .checkbox(&mut agc_enabled, "SSB audio AGC (automatic volume)")
+                .changed()
+            {
+                self.ssb_agc_enabled.store(agc_enabled, Ordering::Relaxed);
+            }
+            ui.small("AGC uses fast attack and slower release to reduce volume changes.");
         }
 
         // BFO remains adjustable while the receiver is running.
@@ -1773,6 +1792,7 @@ fn run_receiver(
     audio_enabled: Arc<AtomicBool>,
     audio_queue: Arc<Mutex<VecDeque<f32>>>,
     bfo_frequency_hz: Arc<AtomicI32>,
+    ssb_agc_enabled: Arc<AtomicBool>,
     tx: &SyncSender<StreamMessage>,
 ) -> Result<(), String> {
     println!(
@@ -1894,6 +1914,7 @@ fn run_receiver(
                 demodulator.process_iq_u8(&chunk)
             } else if let Some(demodulator) = &mut ssb_demodulator {
                 demodulator.set_bfo_frequency_hz(bfo_frequency_hz.load(Ordering::Relaxed) as f32);
+                demodulator.set_agc_enabled(ssb_agc_enabled.load(Ordering::Relaxed));
                 demodulator.process_iq_u8(&chunk)
             } else {
                 Ok(Vec::new())

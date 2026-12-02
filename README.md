@@ -1,25 +1,34 @@
-# RustSDR — configurable SSB bandwidth
+# RustSDR — SSB AGC update
 
-Adds selectable SSB receive bandwidth while preserving the previous BFO implementation.
+This update builds on the previous SSB bandwidth + BFO implementation.
 
-## Included files
+## What's new
+
+- SSB audio AGC (automatic gain control), enabled by default.
+- Live GUI checkbox to enable/bypass AGC while receiving.
+- Fast attack and slower release envelope/gain smoothing to reduce clipping and volume pumping.
+- AGC is applied after SSB audio filtering and before the final output limiter.
+- Adds basic tests for AGC state and finite, bounded output.
+
+## Files
+
+Replace these files in the RustSDR workspace:
+
 - `crates/rustsdr-app/src/main.rs`
 - `crates/rustsdr-dsp/src/ssb.rs`
 
-## Install
-Replace those two files in your RustSDR workspace. This bundle assumes the previous BFO update is installed; the included `main.rs` contains the BFO controls and the new bandwidth selector.
+The previous SSB export in `crates/rustsdr-dsp/src/lib.rs` must remain:
 
-In `crates/rustsdr-dsp/src/lib.rs`, update the existing SSB export to:
 ```rust
 pub use ssb::{SsbBandwidth, SsbDemodulator, SsbSideband};
 ```
-Do not replace your entire `lib.rs`; retain all existing module declarations and exports.
 
-## Usage
-Select SSB-USB or SSB-LSB, choose 1.8, 2.4, or 3.0 kHz, then start the receiver. Stop the receiver before changing bandwidth. The lower passband edge remains 250 Hz. BFO remains adjustable during reception.
+Do not replace the rest of `lib.rs`; preserve the other DSP module declarations and exports.
 
-## Verify
-From the workspace root:
+## Build and test
+
+Run from the workspace root:
+
 ```bash
 cargo fmt --all
 cargo check --workspace
@@ -27,4 +36,9 @@ cargo test --workspace
 cargo run --release -p rustsdr-app
 ```
 
-The source bundle has not been compiled against your local workspace in this environment.
+## Notes
+
+- AGC is enabled by default for SSB USB and LSB.
+- Use the `SSB audio AGC` checkbox to bypass it while receiving.
+- The AGC target and attack/release constants are currently fixed in `ssb.rs`; there is no AGC speed or target-level control yet.
+- This source bundle was generated from the previous SSB bandwidth update. It has not been compiled against the user's local workspace; run the commands above and share any compiler output if a fix is needed.

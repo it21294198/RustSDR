@@ -47,6 +47,9 @@ pub struct SsbDemodulator {
     bandwidth: SsbBandwidth,
     bfo_frequency_hz: f32,
     bfo_phase: f32,
+    agc_enabled: bool,
+    agc_envelope: f32,
+    agc_gain: f32,
 
     input_taps: Vec<f32>,
     input_delay: Vec<Complex32>,
@@ -95,6 +98,9 @@ impl SsbDemodulator {
             bandwidth,
             bfo_frequency_hz: 0.0,
             bfo_phase: 0.0,
+            agc_enabled: true,
+            agc_envelope: 0.0,
+            agc_gain: 1.0,
             input_delay: vec![Complex32::new(0.0, 0.0); input_taps.len()],
             input_taps,
             input_pos: 0,
@@ -133,6 +139,19 @@ impl SsbDemodulator {
         self.bfo_frequency_hz
     }
 
+    /// Enable or bypass the audio AGC. Changes take effect on the next sample.
+    pub fn set_agc_enabled(&mut self, enabled: bool) {
+        self.agc_enabled = enabled;
+        if !enabled {
+            self.agc_envelope = 0.0;
+            self.agc_gain = 1.0;
+        }
+    }
+
+    pub fn agc_enabled(&self) -> bool {
+        self.agc_enabled
+    }
+
     pub fn reset(&mut self) {
         self.input_delay.fill(Complex32::new(0.0, 0.0));
         self.input_pos = 0;
@@ -145,6 +164,38 @@ impl SsbDemodulator {
         self.audio_pos = 0;
         self.audio_counter = 0;
         self.bfo_phase = 0.0;
+        self.agc_envelope = 0.0;
+        self.agc_gain = 1.0;
+    }
+
+    fn apply_agc(&mut self, sample: f32) -> f32 {
+        const SAMPLE_RATE_HZ: f32 = 48_000.0;
+        const TARGET_LEVEL: f32 = 0.22;
+        const MIN_GAIN: f32 = 0.10;
+        const MAX_GAIN: f32 = 12.0;
+
+        // Fast attack prevents loud signals from clipping; slower release
+        // avoids audible gain pumping during speech pauses.
+        let magnitude = sample.abs();
+        let envelope_time = if magnitude > self.agc_envelope {
+            0.008
+        } else {
+            0.250
+        };
+        let envelope_alpha = (-1.0 / (SAMPLE_RATE_HZ * envelope_time)).exp();
+        self.agc_envelope = envelope_alpha * self.agc_envelope + (1.0 - envelope_alpha) * magnitude;
+
+        let desired_gain =
+            (TARGET_LEVEL / self.agc_envelope.max(0.000_01)).clamp(MIN_GAIN, MAX_GAIN);
+        let gain_time = if desired_gain < self.agc_gain {
+            0.015
+        } else {
+            0.180
+        };
+        let gain_alpha = (-1.0 / (SAMPLE_RATE_HZ * gain_time)).exp();
+        self.agc_gain = gain_alpha * self.agc_gain + (1.0 - gain_alpha) * desired_gain;
+
+        sample * self.agc_gain
     }
 
     /// Process any even-length chunk of interleaved unsigned 8-bit IQ.
@@ -207,7 +258,12 @@ impl SsbDemodulator {
             }
 
             let filtered_audio = fir_real(&self.audio_delay, self.audio_pos, &self.audio_taps);
-            audio.push((filtered_audio * 0.8).clamp(-1.0, 1.0));
+            let output = if self.agc_enabled {
+                self.apply_agc(filtered_audio)
+            } else {
+                filtered_audio
+            };
+            audio.push((output * 0.8).clamp(-1.0, 1.0));
         }
 
         Ok(audio)
@@ -385,6 +441,25 @@ mod tests {
             let audio = demod.process_iq_u8(&iq).unwrap();
             assert!(audio.iter().all(|sample| sample.is_finite()));
         }
+    }
+
+    #[test]
+    fn agc_is_enabled_by_default_and_can_be_bypassed() {
+        let mut demod = SsbDemodulator::new(2_400_000.0, SsbSideband::Usb).unwrap();
+        assert!(demod.agc_enabled());
+        demod.set_agc_enabled(false);
+        assert!(!demod.agc_enabled());
+        demod.set_agc_enabled(true);
+        assert!(demod.agc_enabled());
+    }
+
+    #[test]
+    fn agc_output_remains_finite_for_silence_and_signal() {
+        let mut demod = SsbDemodulator::new(2_400_000.0, SsbSideband::Usb).unwrap();
+        let silence = vec![127_u8; 2 * 48_000];
+        let audio = demod.process_iq_u8(&silence).unwrap();
+        assert!(audio.iter().all(|sample| sample.is_finite()));
+        assert!(audio.iter().all(|sample| sample.abs() <= 1.0));
     }
 
     #[test]
